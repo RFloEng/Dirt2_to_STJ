@@ -15,9 +15,11 @@ User guide (in Spanish): [src/README.md](src/README.md).
   You need your own legally obtained copy of DiRT Rally 2.0.
 - **Do not share what the tool extracts or converts.** Those files are copyrighted by Codemasters / Electronic Arts.
   The licence of this repository covers its source code only, not anything produced from the game.
-- The game's licence agreement may restrict extracting data or reverse engineering, and reading its archives involves
-  decrypting them with keys held by your installation. Whether you may do that depends on the agreement you accepted
-  and on the law where you live. That is your responsibility.
+- **No decryption keys are included.** DiRT Rally 2.0's archives are encrypted, and each user's keys must come from
+  their own installation: when you run the extractor, it reads them from your `dirtrally2.exe`. Do not add keys to
+  this repository, a fork, an issue or a pull request.
+- The game's licence agreement may restrict extracting or decrypting data, or reverse engineering. Whether you may do
+  that depends on the agreement you accepted and on the law where you live. That is your responsibility.
 - Not affiliated with, endorsed by or sponsored by Codemasters, Electronic Arts or the Blender Foundation.
   *DiRT* and *DiRT Rally* are trademarks of their owners and are used here only to say what the tool reads.
 
