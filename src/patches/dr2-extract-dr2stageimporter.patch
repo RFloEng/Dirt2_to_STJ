@@ -1,0 +1,2105 @@
+diff --git a/config/surface-map.toml b/config/surface-map.toml
+index 255e529..6a36f3a 100644
+--- a/config/surface-map.toml
++++ b/config/surface-map.toml
+@@ -62,6 +62,7 @@
+ # MUD (depth 0.012), MUDBANK
+ "MD0+" = "PM_SurfaceSand"
+ "MB0+" = "PM_SurfaceSand"
++"MDB+" = "PM_SurfaceSand"          # MUDBANK (DirtFish / twin_peaks)
+ 
+ # --- grass -----------------------------------------------------------------------------------------------------
+ # GRASS, GRASS_LEAVES, GRASS_OUTFIELD, GRASS_WET
+@@ -94,12 +95,14 @@
+ "TRD+" = "PM_SurfaceTarmacSmooth"   # TARMAC_ROUGHDRY: no rough-tarmac material in ACR
+ "TR2+" = "PM_SurfaceTarmacSmooth"   # TARMAC_ROUGHDRY
+ "CON+" = "PM_SurfaceConcrete"       # CONCRETE
++"CLE+" = "PM_SurfaceConcrete"       # CONCRETE_LEAVES (DirtFish / twin_peaks)
+ "CNR+" = "PM_SurfaceKerb"           # CONCRETE_RIDGED: ridged concrete edging/gutters (bumps 0.02)
+ "CPR+" = "PM_SurfaceKerb"           # CONCRETE_POLISHED_RIDGED
+ "CBW+" = "PM_SurfaceCobblestones"   # COBBLES_WET
+ "WDB+" = "PM_SurfaceConcrete"       # WOOD_BOARD: bridge decking; no drivable wood material in ACR
+ "WDS+" = "PM_SurfaceConcrete"       # WOODEN_SLAT
+ "MRD+" = "PM_SurfaceMetal"          # METAL_RIDGED
++"MET+" = "PM_SurfaceMetal"          # METAL (DirtFish / twin_peaks)
+ "CATG" = "PM_SurfaceMetal"          # cattle grid (base PHYS, mechanics CATTLEGRID)
+ 
+ # --- other -----------------------------------------------------------------------------------------------------
+diff --git a/scripts/bootstrap.ps1 b/scripts/bootstrap.ps1
+index c36b873..1c2b38d 100644
+--- a/scripts/bootstrap.ps1
++++ b/scripts/bootstrap.ps1
+@@ -32,7 +32,10 @@ foreach ($repo in $repos) {
+     # Idempotent: a patch that already applies in reverse is considered applied.
+     $patchDir = Join-Path $root 'tools\dr2-extract\vendor-patches'
+     foreach ($patch in (Get-ChildItem -Path $patchDir -Filter "$($repo.Name)-*.patch" -ErrorAction SilentlyContinue)) {
++        # Windows PowerShell 5.1 turns git's stderr into a terminating error under 'Stop'
++        $ErrorActionPreference = 'Continue'
+         git -C $dir -c core.autocrlf=false apply --check --ignore-whitespace -R $patch.FullName 2>$null
++        $ErrorActionPreference = 'Stop'
+         if ($LASTEXITCODE -eq 0) { Write-Host "  patch already applied: $($patch.Name)"; continue }
+         git -C $dir -c core.autocrlf=false apply --ignore-whitespace $patch.FullName
+         if ($LASTEXITCODE -ne 0) { throw "applying $($patch.Name) to $dir failed" }
+diff --git a/tools/dr2-extract/BinPlacements.cs b/tools/dr2-extract/BinPlacements.cs
+new file mode 100644
+index 0000000..f952ffc
+--- /dev/null
++++ b/tools/dr2-extract/BinPlacements.cs
+@@ -0,0 +1,124 @@
++using System.Numerics;
++using System.Xml;
++
++namespace Dr2Extract;
++
++/// <summary>
++/// <c>route_N/trees.bin</c> and <c>route_N/ornaments.bin</c>: instanced placements of the location's
++/// <c>trees_references.xml</c> / <c>ornaments_references.xml</c> entries (<c>instanceref reference_id filename</c>).
++/// Each record starts with a u32 reference_id and holds a 3x3 matrix (row-major, rows are the local x, y, z axes, as
++/// in objects.ens) followed by the world position. The headers give where the records are:
++/// trees: count u32 at 0x30 (repeated at 0x44), first record u32 at 0x3C, 96-byte records, matrix at +8, and the
++/// records end exactly at the end of the file;
++/// ornaments: first record u32 at 0x50, count u32 at 0x58, 212-byte records, matrix at +16 (a further table follows).
++/// A layout is accepted only when every one of its records names a known reference_id; anything else is an error.
++/// </summary>
++internal static class BinPlacements
++{
++    internal sealed record Placement(string Name, uint ReferenceId, Matrix4x4 World);
++
++    /// <summary><paramref name="Degenerate"/>: records whose matrix has an axis of length zero or a value that is not
++    /// finite; they cannot be placed and are not in <paramref name="Placements"/>.</summary>
++    internal sealed record Result(List<Placement> Placements, int Stride, int MatrixOffset, int FirstRecord, string? Error,
++        int Records = 0, int Degenerate = 0);
++
++    public static Dictionary<uint, string> LoadReferences(string xmlPath)
++    {
++        var refs = new Dictionary<uint, string>();
++        foreach (XmlElement e in StageObjects.LoadXml(xmlPath).SelectNodes("//instanceref")!)
++        {
++            if (uint.TryParse(e.GetAttribute("reference_id"), out var id) && e.GetAttribute("filename") is { Length: > 0 } name)
++            {
++                refs[id] = name;
++            }
++        }
++
++        return refs;
++    }
++
++    public static Result Load(string binPath, IReadOnlyDictionary<uint, string> refs) => Parse(File.ReadAllBytes(binPath), refs);
++
++    public static Result Parse(byte[] b, IReadOnlyDictionary<uint, string> refs)
++    {
++        uint U(int o) => o + 4 <= b.Length ? BitConverter.ToUInt32(b, o) : 0;
++
++        bool Records(long first, long count, int stride)
++        {
++            if (count <= 0 || first < 0x40 || first + stride * count > b.Length)
++            {
++                return false;
++            }
++
++            for (var i = 0; i < count; i++)
++            {
++                if (!refs.ContainsKey(U((int)(first + stride * i))))
++                {
++                    return false;
++                }
++            }
++
++            return true;
++        }
++
++        if (U(0x30) == U(0x44) && U(0x3C) + 96L * U(0x30) == b.Length && Records(U(0x3C), U(0x30), 96))
++        {
++            return Read((int)U(0x3C), (int)U(0x30), 96, 8);
++        }
++
++        if (Records(U(0x50), U(0x58), 212))
++        {
++            return Read((int)U(0x50), (int)U(0x58), 212, 16);
++        }
++
++        return new Result([], 0, 0, 0, "layout not recognised (header record table not found)");
++
++        Result Read(int first, int count, int stride, int matrix)
++        {
++            var placements = new List<Placement>(count);
++            var degenerate = 0;
++            var f = new float[12];
++            for (var i = 0; i < count; i++)
++            {
++                var o = first + stride * i;
++                for (var k = 0; k < 12; k++)
++                {
++                    f[k] = BitConverter.ToSingle(b, o + matrix + 4 * k);
++                }
++
++                if (!f.All(float.IsFinite) || Enumerable.Range(0, 3).Any(r => new Vector3(f[3 * r], f[3 * r + 1], f[3 * r + 2]).Length() < 1e-6f))
++                {
++                    degenerate++;
++                    continue;
++                }
++
++                var id = BitConverter.ToUInt32(b, o);
++                placements.Add(new Placement(refs[id], id,
++                    new Matrix4x4(f[0], f[1], f[2], 0, f[3], f[4], f[5], 0, f[6], f[7], f[8], 0, f[9], f[10], f[11], 1)));
++            }
++
++            return new Result(placements, stride, matrix, first, null, count, degenerate);
++        }
++    }
++
++    /// <summary><c>placements-info &lt;file.bin&gt; &lt;references.xml&gt;</c>: record layout and per-name counts.</summary>
++    public static int Info(string[] args)
++    {
++        var pos = Program.Positional(args);
++        var refs = LoadReferences(pos[1]);
++        var r = Load(pos[0], refs);
++        Console.WriteLine($"{Path.GetFileName(pos[0])}: {r.Placements.Count} placements, stride {r.Stride}, matrix at +{r.MatrixOffset}, " +
++                          $"first record at {r.FirstRecord}, {r.Records} records, {r.Degenerate} degenerate{(r.Error is null ? "" : $", error: {r.Error}")}");
++        foreach (var g in r.Placements.GroupBy(p => p.Name).OrderByDescending(g => g.Count()))
++        {
++            var s = g.Select(p => new Vector3(p.World.M11, p.World.M12, p.World.M13).Length()).ToList();
++            Console.WriteLine($"  {g.Key}\t{g.Count()}\tscale {s.Min():0.###}..{s.Max():0.###}");
++        }
++
++        foreach (var p in r.Placements.Take(3))
++        {
++            Console.WriteLine($"  e.g. {p.Name} at {p.World.Translation}");
++        }
++
++        return r.Error is null ? 0 : 1;
++    }
++}
+diff --git a/tools/dr2-extract/Dr2Install.cs b/tools/dr2-extract/Dr2Install.cs
+index c207215..81d9d5e 100644
+--- a/tools/dr2-extract/Dr2Install.cs
++++ b/tools/dr2-extract/Dr2Install.cs
+@@ -105,10 +105,20 @@ internal sealed class Dr2Install
+         {
+             yield return _layers[name];
+         }
++
++        // game\game.nefs (opened on demand): the shared sponsor libraries, tracks/sponsors/*
++        if (path.StartsWith("tracks/sponsors/", StringComparison.OrdinalIgnoreCase) && _layers.TryGetValue("game.nefs", out var shared))
++        {
++            yield return shared;
++        }
+     }
+ 
+     public bool Exists(string path) => Order(path).Any(l => l.Files.ContainsKey(path));
+ 
++    /// <summary>Extracted size of <paramref name="path"/> from the archive index (nothing is extracted); -1 if absent.</summary>
++    public long Size(string path) =>
++        Order(path).FirstOrDefault(l => l.Files.ContainsKey(path)) is { } l ? (long)l.Files[path].ExtractedSize : -1;
++
+     public IEnumerable<string> List(string prefix) =>
+         _layers.Values.SelectMany(l => l.Files.Keys).Where(k => k.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+             .Distinct(StringComparer.OrdinalIgnoreCase).Order(StringComparer.Ordinal);
+diff --git a/tools/dr2-extract/GroundCover.cs b/tools/dr2-extract/GroundCover.cs
+new file mode 100644
+index 0000000..2e820b6
+--- /dev/null
++++ b/tools/dr2-extract/GroundCover.cs
+@@ -0,0 +1,336 @@
++using System.Globalization;
++using System.Numerics;
++using System.Text.Json;
++using System.Xml;
++using EgoEngineLibrary.Graphics.Pssg;
++using EgoEngineLibrary.Graphics.Pssg.Elements;
++
++namespace Dr2Extract;
++
++/// <summary>
++/// DR2's ground cover (grass and small plants), which the game scatters at run time near the camera:
++/// <list type="bullet">
++/// <item><c>&lt;location&gt;/grass.grs</c>: where it grows. Little-endian: <c>u32 version (15)</c>, <c>u32 n</c>,
++/// <c>n x u32</c> block counts (one per group), one <c>u32</c> file offset per block, then the blocks, each 16-byte
++/// aligned: <c>u16 vertices V</c>, <c>u16 triangles T</c>, 8 zero bytes, bounding box <c>float3 min, float3 max</c>,
++/// V x 20-byte vertices (<c>u16 x, u16 z</c> over the box, <c>u8 y</c> over the box + <c>u8 1</c>, <c>u16 0x8410</c>,
++/// <c>float3 normal</c>), T x 4-byte triangles (<c>u8 a, b, c, type</c>). The type (0..10) is the index of a
++/// <c>&lt;type&gt;</c> in ground_cover.xml. The height reading was checked against the stored normals.</item>
++/// <item><c>ground_cover.xml</c>: per type the spacing (m) and per variant a scale range and a weighting;</item>
++/// <item><c>ground_cover.pssg</c>: one card mesh per variant (RENDERNODE <c>tNN_VV</c> under NODE <c>type_NN</c>).</item>
++/// </list>
++/// stage-ir keeps the patches in the corridor and scatters clumps over them (one per spacing², a variant chosen by
++/// weighting, a random scale and heading; DR2's deviation and noise parameters are not reproduced). Writes
++/// <c>ground_cover/patches.bin</c>, <c>ground_cover/points.bin</c> and <c>render/ground_cover.glb</c> (cards).
++/// </summary>
++internal static class GroundCover
++{
++    /// <summary>points.bin holds this many times DR2's count of clumps (see rank).</summary>
++    public const float Oversample = 2f;
++
++    /// <summary>grass.grs triangles are quadtree cells of the painted area (cell size = the type's spacing, refined at its edges),
++    /// so DR2 most likely places one clump per cell: area / spacing² gave 20-50x fewer plants than the game shows.
++    /// true: one clump per triangle (the default); false: area / spacing² (set DR2_GRASS_AREA=1).</summary>
++    public static readonly bool PerTriangle = Environment.GetEnvironmentVariable("DR2_GRASS_AREA") != "1";
++
++    internal sealed record Variant(string Name, float ScaleMin, float ScaleMax, float Weight);
++
++    internal sealed record GcType(string Name, float Spacing, float Deviation, float NoiseTiling, float NoiseInfluence,
++        List<Variant> Variants);
++
++    internal sealed record Patches(List<Vector3> Vertices, List<(int A, int B, int C, int Type)> Triangles, int Version,
++        int Blocks, int BlocksKept);
++
++    public static List<GcType> LoadTypes(string xmlPath)
++    {
++        var doc = StageObjects.LoadXml(xmlPath);
++        float F(XmlElement e, string a) =>
++            float.TryParse(e.GetAttribute(a), NumberStyles.Float, CultureInfo.InvariantCulture, out var v) ? v : 0f;
++        return doc.SelectNodes("//type")!.Cast<XmlElement>().Select(t => new GcType(
++            t.GetAttribute("name"), F(t, "spacing"), F(t, "deviation"), F(t, "noiseTiling"), F(t, "noiseInfluence"),
++            t.SelectNodes("variant")!.Cast<XmlElement>()
++                .Select(v => new Variant(v.GetAttribute("name"), F(v, "scaleMin"), F(v, "scaleMax"), F(v, "weighting"))).ToList()))
++            .ToList();
++    }
++
++    /// <summary>The grass.grs triangles whose centroid passes <paramref name="keep"/>.</summary>
++    public static Patches LoadGrs(byte[] b, Func<Vector3, bool> keep)
++    {
++        uint U(long o) => o + 4 <= b.Length ? BitConverter.ToUInt32(b, (int)o) : throw new InvalidDataException($"grass.grs: truncated at {o}");
++        var version = (int)U(0);
++        var groups = U(4);
++        if (groups is 0 or > 4096) throw new InvalidDataException($"grass.grs: {groups} groups");
++        long blocks = 0;
++        for (var g = 0; g < groups; g++) blocks += U(8 + 4 * g);
++        var table = 8 + 4 * groups;
++        if (blocks <= 0 || table + 4 * blocks > b.Length) throw new InvalidDataException($"grass.grs: {blocks} blocks do not fit");
++
++        var verts = new List<Vector3>();
++        var tris = new List<(int, int, int, int)>();
++        var kept = 0;
++        var local = new Vector3[65536];
++        for (long k = 0; k < blocks; k++)
++        {
++            long s = U(table + 4 * k);
++            int v = BitConverter.ToUInt16(b, (int)s), t = BitConverter.ToUInt16(b, (int)s + 2);
++            var need = 36 + 20L * v + 4L * t;
++            if (s + need > b.Length) throw new InvalidDataException($"grass.grs: block {k} at {s} runs past the end");
++            var min = new Vector3(BitConverter.ToSingle(b, (int)s + 12), BitConverter.ToSingle(b, (int)s + 16), BitConverter.ToSingle(b, (int)s + 20));
++            var max = new Vector3(BitConverter.ToSingle(b, (int)s + 24), BitConverter.ToSingle(b, (int)s + 28), BitConverter.ToSingle(b, (int)s + 32));
++            if (!(keep(min) || keep(max) || keep((min + max) / 2) || keep(new Vector3(min.X, min.Y, max.Z)) || keep(new Vector3(max.X, min.Y, min.Z))))
++            {
++                continue;   // a block is at most ~60 m across; the corridor test on its corners and centre is enough
++            }
++
++            for (var i = 0; i < v; i++)
++            {
++                var o = (int)s + 36 + 20 * i;
++                var f = new Vector3(BitConverter.ToUInt16(b, o) / 65535f, b[o + 4] / 255f, BitConverter.ToUInt16(b, o + 2) / 65535f);
++                local[i] = min + (max - min) * f;
++            }
++
++            var first = verts.Count;
++            var map = new int[v];
++            Array.Fill(map, -1);
++            var t0 = (int)s + 36 + 20 * v;
++            var any = false;
++            for (var j = 0; j < t; j++)
++            {
++                int a = b[t0 + 4 * j], c1 = b[t0 + 4 * j + 1], c2 = b[t0 + 4 * j + 2], type = b[t0 + 4 * j + 3];
++                if (a >= v || c1 >= v || c2 >= v || !keep((local[a] + local[c1] + local[c2]) / 3)) continue;
++                int Idx(int i)
++                {
++                    if (map[i] < 0)
++                    {
++                        map[i] = verts.Count;
++                        verts.Add(local[i]);
++                    }
++
++                    return map[i];
++                }
++
++                tris.Add((Idx(a), Idx(c1), Idx(c2), type));
++                any = true;
++            }
++
++            if (any) kept++;
++            else verts.RemoveRange(first, verts.Count - first);
++        }
++
++        return new Patches(verts, tris, version, (int)blocks, kept);
++    }
++
++    /// <summary>
++    /// Clumps over the patches: per triangle of type t, one of them (PerTriangle; else area / spacing² on average), uniformly placed; variant by
++    /// weighting; scale uniform in [scaleMin, scaleMax] (either order); heading uniform. Deterministic (fixed seed).
++    /// Returns (position, heading in radians about +Y, scale, global variant index, rank). <paramref name="density"/>
++    /// times DR2's count is made; rank is uniform in [0, 1), so rank &lt; f / density keeps f times DR2's count.
++    /// </summary>
++    public static List<(Vector3 P, float Yaw, float Scale, int Variant, float Rank)> Scatter(Patches p, List<GcType> types,
++        Dictionary<string, int> variantIndex, float density = 1f)
++    {
++        var rng = new Random(20181105);
++        var result = new List<(Vector3, float, float, int, float)>();
++        foreach (var (a, b, c, type) in p.Triangles)
++        {
++            if (type >= types.Count) continue;
++            var ty = types[type];
++            var total = ty.Variants.Where(v => variantIndex.ContainsKey(v.Name)).Sum(v => Math.Max(0, v.Weight));
++            if (ty.Spacing <= 0 || total <= 0) continue;
++            var (pa, pb, pc) = (p.Vertices[a], p.Vertices[b], p.Vertices[c]);
++            var area = Vector3.Cross(pb - pa, pc - pa).Length() / 2;
++            var expected = PerTriangle ? density : density * area / (ty.Spacing * ty.Spacing);
++            var n = (int)expected + (rng.NextDouble() < expected - (int)expected ? 1 : 0);
++            for (var i = 0; i < n; i++)
++            {
++                var r1 = MathF.Sqrt((float)rng.NextDouble());
++                var r2 = (float)rng.NextDouble();
++                var pos = (1 - r1) * pa + r1 * (1 - r2) * pb + r1 * r2 * pc;
++                var pick = rng.NextDouble() * total;
++                var chosen = ty.Variants.Last(v => variantIndex.ContainsKey(v.Name) && v.Weight > 0);
++                foreach (var v in ty.Variants.Where(v => variantIndex.ContainsKey(v.Name) && v.Weight > 0))
++                {
++                    if ((pick -= v.Weight) < 0)
++                    {
++                        chosen = v;
++                        break;
++                    }
++                }
++
++                var (lo, hi) = (MathF.Min(chosen.ScaleMin, chosen.ScaleMax), MathF.Max(chosen.ScaleMin, chosen.ScaleMax));
++                var scale = lo + (hi - lo) * (float)rng.NextDouble();
++                var yaw = (float)(rng.NextDouble() * 2 * Math.PI);
++                result.Add((pos, yaw, scale, variantIndex[chosen.Name], (float)rng.NextDouble()));
++            }
++        }
++
++        return result;
++    }
++
++    /// <summary><c>grass-info &lt;grass.grs&gt; [ground_cover.xml]</c>: blocks, triangles and area per type, and the clumps
++    /// the scatter would make.</summary>
++    public static int Info(string[] args)
++    {
++        var pos = Program.Positional(args);
++        var p = LoadGrs(File.ReadAllBytes(pos[0]), _ => true);
++        Console.WriteLine($"grass.grs version {p.Version}: {p.Blocks} blocks, {p.Vertices.Count} vertices, {p.Triangles.Count} triangles");
++        var types = pos.Length > 1 ? LoadTypes(pos[1]) : [];
++        var index = types.SelectMany(t => t.Variants.Select(v => v.Name)).Distinct().Select((v, i) => (v, i)).ToDictionary(x => x.v, x => x.i);
++        var points = types.Count > 0 ? Scatter(p, types, index) : [];
++        foreach (var g in p.Triangles.GroupBy(t => t.Type).OrderBy(g => g.Key))
++        {
++            var area = g.Sum(t => Vector3.Cross(p.Vertices[t.B] - p.Vertices[t.A], p.Vertices[t.C] - p.Vertices[t.A]).Length() / 2);
++            var name = g.Key < types.Count ? $"{types[g.Key].Name} (spacing {types[g.Key].Spacing} m)" : "";
++            var clumps = g.Key < types.Count ? points.Count(x => types[g.Key].Variants.Any(v => index[v.Name] == x.Variant)) : 0;
++            Console.WriteLine($"  type {g.Key} {name}: {g.Count()} triangles, {area:F0} m2, {clumps} clumps");
++        }
++
++        if (p.Vertices.Count > 0)
++        {
++            var min = p.Vertices.Aggregate(Vector3.Min);
++            var max = p.Vertices.Aggregate(Vector3.Max);
++            Console.WriteLine($"  bounds {min} .. {max}; {points.Count} clumps in all");
++        }
++
++        return 0;
++    }
++
++    /// <summary>stage-ir step: writes the ground-cover files and returns the stage.json "ground_cover" entry (null when
++    /// the location has no grass.grs).</summary>
++    public static async Task<object?> Build(Dr2Install install, StageRef st, Func<Vector3, bool> inCorridor, bool render,
++        MeshOutput meshOutput, string outDir)
++    {
++        string? Find(string file) => install.Exists($"{st.RouteDir}/{file}") ? $"{st.RouteDir}/{file}"
++            : install.Exists($"{st.LocDir}/{file}") ? $"{st.LocDir}/{file}" : null;
++        var grsPath = Find("grass.grs");
++        var xmlPath = Find("ground_cover.xml");
++        if (grsPath is null || xmlPath is null)
++        {
++            return null;
++        }
++
++        try
++        {
++            var types = LoadTypes(await install.FetchAsync(xmlPath));
++            var patches = LoadGrs(await File.ReadAllBytesAsync(await install.FetchAsync(grsPath)), inCorridor);
++            var dir = Path.Combine(outDir, "ground_cover");
++            Directory.CreateDirectory(dir);
++
++            // the cards: one prototype per variant that ground_cover.pssg has a render node for
++            var pssgPath = Find("ground_cover.pssg");
++            var cards = new Dictionary<string, (Vector3 Min, Vector3 Max, int Triangles)>();
++            object? cardsJson = null;
++            var allVariants = types.SelectMany(t => t.Variants.Select(v => v.Name)).Distinct().ToList();
++            if (render && pssgPath is not null)
++            {
++                var pssg = PssgCommands.Open(await install.FetchAsync(pssgPath));
++                var protos = new List<(string, IReadOnlyList<PssgNode>)>();
++                foreach (var name in allVariants)
++                {
++                    if (pssg.TryGetObject<PssgNode>(name.AsMemory()) is { } n)
++                    {
++                        protos.Add((name, [n]));
++                    }
++                }
++
++                var glb = Path.Combine(outDir, "render", "ground_cover.glb");
++                var file = Path.GetFileName(pssgPath);
++                // the cards' textures live in ground_cover.pssg itself ("#name"): say so for stage-textures, and name
++                // the inputs by their file suffix when the shader's input names are not DR2's usual ones
++                var (result, stats) = PssgMeshExport.ExportPrototypes(protos, glb, meshOutput, localOrigin: true,
++                    material: m => m with
++                    {
++                        Textures = m.Textures.Select(t => new TextureRef(
++                            t.Parameter.StartsWith('T') ? t.Parameter
++                            : t.Texture.EndsWith("_d.tga", StringComparison.OrdinalIgnoreCase) ? "TDiffuseAlphaMap"
++                            : t.Texture.EndsWith("_n.tga", StringComparison.OrdinalIgnoreCase) ? "TNormalMap"
++                            : t.Texture.EndsWith("_s.tga", StringComparison.OrdinalIgnoreCase) ? "TSpecularMap" : t.Parameter,
++                            t.Texture.StartsWith('#') ? file + t.Texture : t.Texture)).ToList(),
++                    });
++                File.WriteAllText(Path.ChangeExtension(glb, ".materials.json"),
++                    JsonSerializer.Serialize(result.Materials.Where(x => x.Triangles > 0), Json.Options));
++                cards = stats;
++                cardsJson = new
++                {
++                    file = "render/ground_cover.glb",
++                    materials = "render/ground_cover.materials.json",
++                    source = pssgPath,
++                    notes = "one glTF node per variant, in card space (the card's offset in ground_cover.pssg removed)",
++                    prototypes = stats.Count,
++                    triangles = result.Triangles,
++                    bounds = stats.ToDictionary(kv => kv.Key, kv => new { min = V(kv.Value.Min), max = V(kv.Value.Max) }),
++                };
++            }
++
++            // variant index = position in this list; clumps only for variants with a card (or all, without --render)
++            var variants = allVariants.Where(v => !render || cards.ContainsKey(v)).ToList();
++            var index = variants.Select((v, i) => (v, i)).ToDictionary(x => x.v, x => x.i);
++            var points = Scatter(patches, types, index, Oversample);
++
++            await using (var w = new BinaryWriter(File.Create(Path.Combine(dir, "patches.bin"))))
++            {
++                foreach (var v in patches.Vertices) { w.Write(v.X); w.Write(v.Y); w.Write(v.Z); }
++                foreach (var (a, b, c, t) in patches.Triangles) { w.Write(a); w.Write(b); w.Write(c); w.Write(t); }
++            }
++
++            await using (var w = new BinaryWriter(File.Create(Path.Combine(dir, "points.bin"))))
++            {
++                foreach (var (p, yaw, scale, v, rank) in points) { w.Write(p.X); w.Write(p.Y); w.Write(p.Z); w.Write(yaw); w.Write(scale); w.Write((float)v); w.Write(rank); }
++            }
++
++            var area = new double[types.Count];
++            var triCount = new int[types.Count];
++            foreach (var (a, b, c, t) in patches.Triangles.Where(x => x.Type < types.Count))
++            {
++                area[t] += Vector3.Cross(patches.Vertices[b] - patches.Vertices[a], patches.Vertices[c] - patches.Vertices[a]).Length() / 2;
++                triCount[t]++;
++            }
++
++            var perVariant = points.Where(p => p.Rank < 1f / Oversample).GroupBy(p => p.Variant).ToDictionary(g => variants[g.Key], g => g.Count());
++            Console.WriteLine($"ground cover: {patches.Triangles.Count} grass triangles in {patches.BlocksKept}/{patches.Blocks} blocks " +
++                              $"({area.Sum():F0} m2), {perVariant.Values.Sum()} clumps at DR2's spacing ({points.Count} stored), {perVariant.Count} variants");
++            return new
++            {
++                notes = "DR2 scatters ground cover at run time; these clumps are a reproduction: per triangle area / spacing^2 " +
++                        "clumps, variant by weighting, scale uniform in [scale_min, scale_max], random heading. DR2's deviation " +
++                        "and noise parameters are not reproduced.",
++                sources = new { patches = grsPath, types = xmlPath, cards = pssgPath },
++                grs_version = patches.Version,
++                types = types.Select((t, i) => new
++                {
++                    index = i, name = t.Name, spacing_m = t.Spacing, deviation = t.Deviation, noise_tiling = t.NoiseTiling,
++                    noise_influence = t.NoiseInfluence, triangles = triCount[i], area_m2 = Math.Round(area[i], 1),
++                    variants = t.Variants.Select(v => new { name = v.Name, scale_min = v.ScaleMin, scale_max = v.ScaleMax, weight = v.Weight }),
++                }),
++                variants,
++                patches = new
++                {
++                    file = "ground_cover/patches.bin",
++                    layout = "float32 x,y,z per vertex (DR2 world), then int32 a,b,c,type per triangle",
++                    vertices = patches.Vertices.Count,
++                    triangles = patches.Triangles.Count,
++                    blocks = patches.Blocks,
++                    blocks_in_corridor = patches.BlocksKept,
++                },
++                points = new
++                {
++                    file = "ground_cover/points.bin",
++                    layout = "float32 x,y,z (DR2 world), heading (radians about +Y), scale, variant (index into variants), rank",
++                    oversample = Oversample,
++                    rank_notes = "rank < f / oversample keeps f times DR2's count (f = 1: DR2's spacing)",
++                    count = points.Count,
++                    at_dr2_spacing = perVariant.Values.Sum(),
++                    per_variant = perVariant,
++                },
++                cards = cardsJson,
++            };
++        }
++        catch (Exception ex) when (ex is InvalidDataException or IOException or XmlException or ArgumentException)
++        {
++            Console.Error.WriteLine($"warning: ground cover skipped: {ex.Message}");
++            return new { error = ex.Message };
++        }
++
++        static float[] V(Vector3 v) => [MathF.Round(v.X, 3), MathF.Round(v.Y, 3), MathF.Round(v.Z, 3)];
++    }
++}
+diff --git a/tools/dr2-extract/Program.cs b/tools/dr2-extract/Program.cs
+index 80580c7..c69fde6 100644
+--- a/tools/dr2-extract/Program.cs
++++ b/tools/dr2-extract/Program.cs
+@@ -36,6 +36,10 @@ internal static class Program
+                 "terrain-info" => TerrainInfo.Run(args[1..]),
+                 "stage-ir" => await StageIr.Run(args[1..]),
+                 "stage-textures" => await StageTextures.Run(args[1..]),
++                "stage-water" => await StageWater.Run(args[1..]),
++                "vegetation-probe" => await VegetationProbe.Run(args[1..]),
++                "placements-info" => BinPlacements.Info(args[1..]),
++                "grass-info" => GroundCover.Info(args[1..]),
+                 "catalog" => await CatalogCommand.Run(args[1..]),
+                 "pacenote-survey" => await PacenoteSurvey.Run(args[1..]),
+                 "route-map-check" => await RouteMapCheck.Run(args[1..]),
+@@ -65,7 +69,7 @@ internal static class Program
+               pssg-to-gltf <file.pssg> <out.glb> [--bounds minx,minz,maxx,maxz] [--node <id-substring>]
+                            [--textures <dir> [--texture-pssg <a.pssg;b.pssg>]]   render meshes (world space) + DDS
+               stage-ir <stage_id> [--render] [--corridor 250] [--out work/ir] [--dr2 <dir>] [--cache <dir>]
+-                       [--surface-map config/surface-map.toml]   DR2 stage -> work/ir/<stage_id>/ (docs/stage-ir.md)
++                       [--surface-map config/surface-map.toml] [--mesh-format glb|raw|both]   DR2 stage -> work/ir/<stage_id>/ (docs/stage-ir.md; raw = <name>.dr2mesh.json/.bin, every vertex stream)
+               catalog [--filter _rally_] [--out work/dr2/catalog]   all stages + surface codes vs surface map
+               pacenote-survey [--filter _rally_] [--out work/dr2/pacenote-survey.md]   codriver field stats + geometry checks
+             DR2 install: --dr2, else %DR2_DIR%, else C:\Games\DiRT Rally 2.0. Set DR2_DEBUG=1 for stack traces,
+diff --git a/tools/dr2-extract/PssgMeshExport.cs b/tools/dr2-extract/PssgMeshExport.cs
+index e83369c..b567e7d 100644
+--- a/tools/dr2-extract/PssgMeshExport.cs
++++ b/tools/dr2-extract/PssgMeshExport.cs
+@@ -1,3 +1,4 @@
++﻿using System.Buffers.Binary;
+ using System.Globalization;
+ using System.Numerics;
+ using System.Text.Json;
+@@ -14,7 +15,9 @@ namespace Dr2Extract;
+ 
+ internal sealed record TextureRef(string Parameter, string Texture);
+ 
+-internal sealed record RenderMaterial(string Name, string ShaderGroup, List<TextureRef> Textures)
++/// <summary>A PSSG shader instance: its texture inputs and its constants (e.g. terrain_array.fx DifUV1..25,
++/// terrain_road.fx Map1UVScaleAndOffset): a number for one-component inputs, a list of numbers for float2..4.</summary>
++internal sealed record RenderMaterial(string Name, string ShaderGroup, List<TextureRef> Textures, SortedDictionary<string, object> Constants)
+ {
+     public int Triangles { get; set; }
+ }
+@@ -31,7 +34,8 @@ internal sealed record RenderExportResult(
+ /// <summary>
+ /// Generic PSSG scene -> glTF for track geometry: walks the NODE library, bakes world transforms into vertices
+ /// (so output is in DR2 world coordinates), takes LOD0 of LOD nodes, and writes positions, normals, vertex colour,
+-/// two UV sets and one glTF material per PSSG shader instance (named after it; textures are listed in the result,
++/// four UV sets (the xy and zw halves of the first two ST streams; terrain_array.fx keeps its layer weights in the fourth)
++/// and one glTF material per PSSG shader instance (named after it; textures are listed in the result,
+ /// not embedded).
+ /// </summary>
+ internal static class PssgMeshExport
+@@ -85,13 +89,14 @@ internal static class PssgMeshExport
+     }
+ 
+     public static RenderExportResult Export(PssgFile pssg, string outGlb, Func<Vector3, bool>? keepTriangle,
+-        string? nodeFilter = null)
++        string? nodeFilter = null, MeshOutput output = MeshOutput.Glb)
+     {
+         var library = pssg.Elements<PssgLibrary>().FirstOrDefault(x => x.Type == "NODE")
+                       ?? pssg.Elements<PssgLibrary>().FirstOrDefault(x => x.Type == "YYY")
+                       ?? throw new InvalidDataException("no NODE library in pssg");
+ 
+-        var writer = new SceneWriter(keepTriangle, nodeFilter);
++        using var raw = output == MeshOutput.Glb ? null : new RawMeshWriter(Path.ChangeExtension(outGlb, null));
++        var writer = new SceneWriter(keepTriangle, nodeFilter, raw, output != MeshOutput.Raw);
+         foreach (var root in library.ChildElements.OfType<PssgNode>())
+         {
+             writer.Walk(root, Matrix4x4.Identity, null);
+@@ -112,16 +117,21 @@ internal static class PssgMeshExport
+     /// prototype's own space. Returns the overall result plus per-prototype bounds and triangle counts.
+     /// </summary>
+     public static (RenderExportResult Result, Dictionary<string, (Vector3 Min, Vector3 Max, int Triangles)> Prototypes)
+-        ExportPrototypes(IEnumerable<(string Name, IReadOnlyList<PssgNode> Nodes)> prototypes, string outGlb)
++        ExportPrototypes(IEnumerable<(string Name, IReadOnlyList<PssgNode> Nodes)> prototypes, string outGlb,
++            MeshOutput output = MeshOutput.Glb, bool localOrigin = false, Func<RenderMaterial, RenderMaterial>? material = null,
++            Dictionary<string, List<float>>? lodValues = null)
+     {
+-        var writer = new SceneWriter(null, null);
++        using var raw = output == MeshOutput.Glb ? null : new RawMeshWriter(Path.ChangeExtension(outGlb, null));
++        var writer = new SceneWriter(null, null, raw, output != MeshOutput.Raw) { Lods = lodValues is not null };
+         var stats = new Dictionary<string, (Vector3 Min, Vector3 Max, int Triangles)>();
+         foreach (var (name, nodes) in prototypes)
+         {
+-            var target = new PrototypeMesh(new MeshBuilder<VertexPositionNormal, VertexColor1Texture2, VertexEmpty>(name));
++            var target = new PrototypeMesh(new MeshBuilder<VertexPositionNormal, VertexColor1Texture4, VertexEmpty>(name));
+             foreach (var node in nodes)
+             {
+-                writer.Walk(node, Matrix4x4.Identity, target);
++                // localOrigin: the node's own translation (e.g. ground-cover cards laid out side by side) is dropped
++                var t = localOrigin ? node.ChildElements.OfType<PssgTransform>().FirstOrDefault()?.Transform.Translation : null;
++                writer.Walk(node, t is { } v ? Matrix4x4.CreateTranslation(-v) : Matrix4x4.Identity, target);
+             }
+ 
+             if (target.Triangles > 0)
+@@ -129,26 +139,75 @@ internal static class PssgMeshExport
+                 writer.Scene.AddRigidMesh(target.Mesh, new NodeBuilder(name));
+                 stats[name] = (target.Min, target.Max, target.Triangles);
+             }
++
++            // lodValues != null: the other levels of detail of LOD nodes (LODRENDERINSTANCELIST k >= 1) as "<name>@lod<k>"; the
++            // "lod" attribute of each list is recorded per prototype (lodValues[name][k]).
++            if (lodValues is not null && target.Triangles > 0)
++            {
++                var levels = Math.Max(target.LodValues.Count, target.MaxX + 1);
++                while (target.LodValues.Count < levels)
++                {
++                    target.LodValues.Add(float.NaN);          // tree "_x<n>" levels carry no lod value
++                }
++
++                if (levels > 1)
++                {
++                    lodValues[name] = target.LodValues;
++                }
++
++                for (var k = 1; k < levels && k < 8; k++)
++                {
++                    var lt = new PrototypeMesh(new MeshBuilder<VertexPositionNormal, VertexColor1Texture4, VertexEmpty>($"{name}@lod{k}"));
++                    writer.LodIndex = k;
++                    foreach (var node in nodes)
++                    {
++                        var t = localOrigin ? node.ChildElements.OfType<PssgTransform>().FirstOrDefault()?.Transform.Translation : null;
++                        writer.Walk(node, t is { } v ? Matrix4x4.CreateTranslation(-v) : Matrix4x4.Identity, lt);
++                    }
++
++                    writer.LodIndex = 0;
++                    if (lt.Triangles > 0)
++                    {
++                        writer.Scene.AddRigidMesh(lt.Mesh, new NodeBuilder($"{name}@lod{k}"));
++                        stats[$"{name}@lod{k}"] = (lt.Min, lt.Max, lt.Triangles);
++                    }
++                }
++            }
+         }
+ 
+-        return (writer.Save(outGlb), stats);
++        var saved = writer.Save(outGlb);
++        return (material is null ? saved : saved with { Materials = saved.Materials.Select(material).ToList() }, stats);
+     }
+ 
+-    private sealed class PrototypeMesh(MeshBuilder<VertexPositionNormal, VertexColor1Texture2, VertexEmpty> mesh)
++    private sealed class PrototypeMesh(MeshBuilder<VertexPositionNormal, VertexColor1Texture4, VertexEmpty> mesh)
+     {
+-        public MeshBuilder<VertexPositionNormal, VertexColor1Texture2, VertexEmpty> Mesh { get; } = mesh;
++        public MeshBuilder<VertexPositionNormal, VertexColor1Texture4, VertexEmpty> Mesh { get; } = mesh;
+ 
+         public Vector3 Min { get; set; } = new(float.MaxValue);
+ 
+         public Vector3 Max { get; set; } = new(float.MinValue);
+ 
+         public int Triangles { get; set; }
++
++        /// <summary>The "lod" attribute of each LODRENDERINSTANCELIST of the LOD node(s) walked into this prototype (LOD0 pass).</summary>
++        public List<float> LodValues { get; } = [];
++
++        /// <summary>Highest "_x<n>" level node found under the prototype (tree templates).</summary>
++        public int MaxX { get; set; }
+     }
+ 
+-    private sealed class SceneWriter(Func<Vector3, bool>? keepTriangle, string? nodeFilter)
++    private sealed class SceneWriter(Func<Vector3, bool>? keepTriangle, string? nodeFilter, RawMeshWriter? raw = null,
++        bool glb = true)
+     {
+         public SceneBuilder Scene { get; } = new();
+ 
++        /// <summary>Which LODRENDERINSTANCELIST of LOD nodes is exported (0 = the most detailed; other levels only for LOD nodes).</summary>
++        public int LodIndex { get; set; }
++
++        public bool Lods { get; set; }
++
++        private bool _inLevel;
++
+         private readonly Dictionary<PssgShaderInstance, (MaterialBuilder Builder, RenderMaterial Info)> _materials = new();
+         private readonly List<string> _skipped = [];
+         private Vector3 _min = new(float.MaxValue), _max = new(float.MinValue);
+@@ -157,7 +216,12 @@ internal static class PssgMeshExport
+         public RenderExportResult Save(string outGlb)
+         {
+             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outGlb))!);
+-            Scene.ToGltf2().SaveGLB(outGlb);
++            if (glb)
++            {
++                Scene.ToGltf2().SaveGLB(outGlb);
++            }
++
++            raw?.Save();
+             return new RenderExportResult(_triangles, _renderNodes, _min, _max,
+                 _materials.Values.Select(m => m.Info).ToList(), _skipped, _windingMatches);
+         }
+@@ -168,6 +232,26 @@ internal static class PssgMeshExport
+             // Track terrain tiles come in pairs: <KIND>_i_j with the real shaders and <KIND>BATCH_i_j drawing the same
+             // surface again with batched_track.fx, so only the former is exported.
+             var duplicate = node.Id.Contains("BATCH_", StringComparison.Ordinal);
++            // tree templates (trees.pssg): "<name>_x0" is the full mesh, "_x1" / "_x2" the coarser levels (the last is a billboard card)
++            // and "_xs" the shadow card; with Lods on, each level is exported in its own pass, the shadow card not at all
++            var enteredLevel = false;
++            if (Lods && target is not null && System.Text.RegularExpressions.Regex.Match(node.Id, @"_x(\d+|s)$") is { Success: true } xm)
++            {
++                if (xm.Groups[1].Value == "s")
++                {
++                    return;
++                }
++
++                var n = int.Parse(xm.Groups[1].Value, CultureInfo.InvariantCulture);
++                target.MaxX = Math.Max(target.MaxX, n);
++                if (n != LodIndex)
++                {
++                    return;
++                }
++
++                _inLevel = enteredLevel = true;
++            }
++
+             if (node is PssgVisibleRenderNode visible && !duplicate &&
+                 (nodeFilter is null || node.Id.Contains(nodeFilter, StringComparison.OrdinalIgnoreCase)))
+             {
+@@ -178,17 +262,51 @@ internal static class PssgMeshExport
+             {
+                 Walk(child, world, target);
+             }
++
++            if (enteredLevel)
++            {
++                _inLevel = false;
++            }
+         }
+ 
+         private void ExportRenderNode(PssgVisibleRenderNode node, Matrix4x4 world, PrototypeMesh? target)
+         {
+-            var instances = node.RenderInstances.ToList();
+-            if (instances.Count == 0 && node is PssgLodVisibleRenderNode lod)
++            // levels of detail: node.RenderInstances (when present) is the most detailed one, each LODRENDERINSTANCELIST is the next
++            // coarser one (its "lod" attribute: 1 -> 0.667 -> 0.333 in DR2's objects); a LOD node without direct instances starts at its first list
++            var direct = node.RenderInstances.ToList();
++            var instances = direct;
++            if (node is PssgLodVisibleRenderNode lod)
+             {
+-                instances = lod.LodRenderInstances.InstanceLists.FirstOrDefault()?.RenderInstances.ToList() ?? [];
++                var lists = lod.LodRenderInstances.InstanceLists.ToList();
++                var levels = new List<List<PssgRenderInstance>>();
++                var values = new List<float>();
++                if (direct.Count > 0)
++                {
++                    levels.Add(direct);
++                    values.Add(1f);
++                }
++
++                foreach (var l in lists)
++                {
++                    float v;
++                    try { v = l.GetAttributeValue<float>("lod"); } catch (Exception) { v = float.NaN; }
++                    levels.Add(l.RenderInstances.ToList());
++                    values.Add(v);
++                }
++
++                if (LodIndex == 0 && target is not null && target.LodValues.Count == 0)
++                {
++                    target.LodValues.AddRange(values);
++                }
++
++                instances = LodIndex < levels.Count ? levels[LodIndex] : [];
++            }
++            else if (LodIndex > 0 && !_inLevel)
++            {
++                instances = [];
+             }
+ 
+-            var mesh = target?.Mesh ?? new MeshBuilder<VertexPositionNormal, VertexColor1Texture2, VertexEmpty>(node.Id);
++            var mesh = target?.Mesh ?? new MeshBuilder<VertexPositionNormal, VertexColor1Texture4, VertexEmpty>(node.Id);
+             var added = 0;
+             foreach (var instance in instances)
+             {
+@@ -210,12 +328,15 @@ internal static class PssgMeshExport
+                     var material = GetMaterial(shader);
+                     var rds = new RdsReader(stream.GetRenderDataSource());
+                     var primitive = mesh.UsePrimitive(material.Builder);
++                    var kept = raw is null ? null : new List<(uint, uint, uint)>();
+                     foreach (var (a, b, c) in rds.Triangles())
+                     {
+                         var pa = Vector3.Transform(rds.Position(a), world);
+                         var pb = Vector3.Transform(rds.Position(b), world);
+                         var pc = Vector3.Transform(rds.Position(c), world);
+-                        if (keepTriangle is not null && !keepTriangle((pa + pb + pc) / 3f))
++                        // centroid, corners and edge midpoints: a long triangle that crosses the corridor has its centroid far outside it
++                        if (keepTriangle is not null && !(keepTriangle((pa + pb + pc) / 3f) || keepTriangle(pa) || keepTriangle(pb) || keepTriangle(pc)
++                            || keepTriangle((pa + pb) / 2f) || keepTriangle((pb + pc) / 2f) || keepTriangle((pa + pc) / 2f)))
+                         {
+                             continue;
+                         }
+@@ -227,8 +348,13 @@ internal static class PssgMeshExport
+                             _windingMatches++;
+                         }
+ 
+-                        primitive.AddTriangle(Vertex(rds, a, pa, world, face), Vertex(rds, b, pb, world, face),
+-                            Vertex(rds, c, pc, world, face));
++                        if (glb)
++                        {
++                            primitive.AddTriangle(Vertex(rds, a, pa, world, face), Vertex(rds, b, pb, world, face),
++                                Vertex(rds, c, pc, world, face));
++                        }
++
++                        kept?.Add((a, b, c));
+                         var (lo, hi) = (Vector3.Min(pa, Vector3.Min(pb, pc)), Vector3.Max(pa, Vector3.Max(pb, pc)));
+                         _min = Vector3.Min(_min, lo);
+                         _max = Vector3.Max(_max, hi);
+@@ -243,6 +369,11 @@ internal static class PssgMeshExport
+                         _triangles++;
+                         added++;
+                     }
++
++                    if (kept is not null)
++                    {
++                        raw!.Add(target?.Mesh.Name ?? node.Id, material.Info.Name, rds, kept, world);
++                    }
+                 }
+                 catch (Exception ex) when (ex is NotSupportedException or InvalidDataException or InvalidOperationException)
+                 {
+@@ -252,7 +383,11 @@ internal static class PssgMeshExport
+ 
+             if (Environment.GetEnvironmentVariable("DR2_PSSG_NODES") is not null)
+             {
+-                Console.WriteLine($"  node {node.Id} instances={instances.Count} kept={added} translation={world.Translation}");
++                var lodInfo = node is PssgLodVisibleRenderNode ln
++                    ? " lods=" + string.Join(",", ln.LodRenderInstances.InstanceLists.Select(l =>
++                        { try { return $"{l.GetAttributeValue<float>("lod")}:{l.RenderInstances.Count()}"; } catch (Exception) { return "?"; } }))
++                    : "";
++                Console.WriteLine($"  node {node.Id} instances={instances.Count} kept={added} translation={world.Translation}{lodInfo}");
+             }
+ 
+             if (added > 0)
+@@ -280,21 +415,58 @@ internal static class PssgMeshExport
+                     definitions is not null && i.ParameterId < definitions.Count ? definitions[(int)i.ParameterId].InputName : $"param{i.ParameterId}",
+                     i.Texture))
+                 .ToList();
+-            var builder = new MaterialBuilder(shader.Id).WithMetallicRoughnessShader().WithBaseColor(Vector4.One);
+-            var entry = (builder, new RenderMaterial(shader.Id, shader.ShaderGroup.TrimStart('#'), textures));
++            var constants = new SortedDictionary<string, object>(StringComparer.Ordinal);
++            foreach (var input in shader.Inputs.Where(i => i.Type != "texture" && i.Value.Length >= 4))
++            {
++                var name = definitions is not null && input.ParameterId < definitions.Count ? definitions[(int)input.ParameterId].InputName : $"param{input.ParameterId}";
++                if (input.Format.StartsWith("int", StringComparison.Ordinal))
++                {
++                    constants[name] = BinaryPrimitives.ReadInt32BigEndian(input.Value);
++                    continue;
++                }
++
++                var values = Enumerable.Range(0, input.Value.Length / 4)
++                    .Select(i => BinaryPrimitives.ReadSingleBigEndian(input.Value.AsSpan(i * 4))).ToArray();
++                if (values.All(float.IsFinite))
++                {
++                    constants[name] = values.Length == 1 ? values[0] : values;
++                }
++            }
++
++            // Two different shader instances can carry the same id (a model's "Material #14" and a tree's): the name is
++            // what the meshes, the importer and the texture list key on, so a name already taken by another definition gets
++            // a suffix ("~1", "~2"...). The same definition keeps its name.
++            var shaderGroup = shader.ShaderGroup.TrimStart('#');
++            var matName = shader.Id;
++            var taken = _materials.Values.Select(m => m.Info).Where(m => m.Name == matName || m.Name.StartsWith(shader.Id + "~", StringComparison.Ordinal)).ToList();
++            bool Same(RenderMaterial m) => m.ShaderGroup == shaderGroup &&
++                m.Textures.Select(t => (t.Parameter, t.Texture)).SequenceEqual(textures.Select(t => (t.Parameter, t.Texture))) &&
++                m.Constants.Count == constants.Count &&
++                m.Constants.All(kv => constants.TryGetValue(kv.Key, out var v) && Equals(JsonSerializer.Serialize(kv.Value), JsonSerializer.Serialize(v)));
++            if (taken.Count > 0 && !taken.Any(Same))
++            {
++                matName = $"{shader.Id}~{taken.Count}";
++            }
++            else if (taken.FirstOrDefault(Same) is { } same)
++            {
++                matName = same.Name;
++            }
++
++            var builder = new MaterialBuilder(matName).WithMetallicRoughnessShader().WithBaseColor(Vector4.One);
++            var entry = (builder, new RenderMaterial(matName, shaderGroup, textures, constants));
+             _materials.Add(shader, entry);
+             return entry;
+         }
+     }
+ 
+-    private static VertexBuilder<VertexPositionNormal, VertexColor1Texture2, VertexEmpty> Vertex(
++    private static VertexBuilder<VertexPositionNormal, VertexColor1Texture4, VertexEmpty> Vertex(
+         RdsReader rds, uint index, Vector3 position, Matrix4x4 world, Vector3 faceNormal)
+     {
+         var normal = rds.HasNormals ? Vector3.TransformNormal(rds.Normal(index), world) : Vector3.Zero;
+         normal = float.IsFinite(normal.X) && normal.LengthSquared() > 1e-8f ? Vector3.Normalize(normal) : faceNormal;
+-        return new VertexBuilder<VertexPositionNormal, VertexColor1Texture2, VertexEmpty>(
++        return new VertexBuilder<VertexPositionNormal, VertexColor1Texture4, VertexEmpty>(
+             new VertexPositionNormal(position, normal),
+-            new VertexColor1Texture2(rds.Color(index), rds.Uv(index, 0), rds.Uv(index, 1)));
++            new VertexColor1Texture4(rds.Color(index), rds.Uv(index, 0), rds.Uv(index, 1), rds.Uv(index, 2), rds.Uv(index, 3)));
+     }
+ 
+     /// <summary>
+diff --git a/tools/dr2-extract/RawMesh.cs b/tools/dr2-extract/RawMesh.cs
+new file mode 100644
+index 0000000..9212d4b
+--- /dev/null
++++ b/tools/dr2-extract/RawMesh.cs
+@@ -0,0 +1,163 @@
++using System.Buffers.Binary;
++using System.Numerics;
++using System.Text.Json;
++
++namespace Dr2Extract;
++
++/// <summary>What <see cref="PssgMeshExport"/> writes: glTF, the raw dr2mesh dump, or both.</summary>
++internal enum MeshOutput
++{
++    Glb,
++    Raw,
++    Both,
++}
++
++/// <summary>
++/// Raw mesh dump ("dr2mesh/1"): every vertex stream of every exported PSSG render instance, as stored by DR2, so a
++/// loader (the Dirt2 Stage Importer for Blender) sees all the data a shader gets, not just what glTF has slots for.
++/// <c>&lt;base&gt;.dr2mesh.json</c> describes meshes, primitives and streams; <c>&lt;base&gt;.dr2mesh.bin</c> holds the
++/// arrays, little-endian, each 16-byte aligned. Per primitive the vertices are the ones its kept triangles use,
++/// renumbered from 0; indices are uint32 triangles. Vertex and Normal are transformed to DR2 world space (float32 x3);
++/// every other stream keeps its components and type (byte-swapped only), e.g. half4 -> f2 x4, uint_color_argb -> u1 x4 in
++/// stored byte order A R G B.
++/// </summary>
++internal sealed class RawMeshWriter : IDisposable
++{
++    private readonly string _json;
++    private readonly FileStream _bin;
++    private readonly List<string> _meshOrder = [];
++    private readonly Dictionary<string, List<object>> _primitives = new(StringComparer.Ordinal);
++    private readonly HashSet<string> _skipped = [];
++
++    public RawMeshWriter(string basePath)
++    {
++        _json = basePath + ".dr2mesh.json";
++        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_json))!);
++        _bin = File.Create(basePath + ".dr2mesh.bin");
++    }
++
++    public string JsonPath => _json;
++
++    public void Add(string mesh, string material, RdsReader rds, IReadOnlyList<(uint A, uint B, uint C)> triangles, Matrix4x4 world)
++    {
++        if (triangles.Count == 0)
++        {
++            return;
++        }
++
++        var map = new Dictionary<uint, int>();
++        var order = new List<uint>();
++        var indices = new byte[triangles.Count * 12];
++        var k = 0;
++        foreach (var (a, b, c) in triangles)
++        {
++            foreach (var v in (ReadOnlySpan<uint>)[a, b, c])
++            {
++                if (!map.TryGetValue(v, out var n))
++                {
++                    n = order.Count;
++                    map[v] = n;
++                    order.Add(v);
++                }
++
++                BinaryPrimitives.WriteInt32LittleEndian(indices.AsSpan(k), n);
++                k += 4;
++            }
++        }
++
++        var streams = new List<object>();
++        var layout = rds.Streams;
++        for (var s = 0; s < layout.Count; s++)
++        {
++            var (renderType, ordinal, dataType) = layout[s];
++            byte[] data;
++            string dtype;
++            int components;
++            var space = "as stored";
++            if ((renderType is "Vertex" or "Normal") && ordinal == 0)
++            {
++                (dtype, components, space) = ("f4", 3, "DR2 world");
++                data = new byte[order.Count * 12];
++                for (var i = 0; i < order.Count; i++)
++                {
++                    var p = renderType == "Vertex"
++                        ? Vector3.Transform(rds.Position(order[i]), world)
++                        : Vector3.TransformNormal(rds.Normal(order[i]), world);
++                    if (renderType == "Normal" && p.LengthSquared() > 1e-12f)
++                    {
++                        p = Vector3.Normalize(p);
++                    }
++
++                    BinaryPrimitives.WriteSingleLittleEndian(data.AsSpan(i * 12), p.X);
++                    BinaryPrimitives.WriteSingleLittleEndian(data.AsSpan(i * 12 + 4), p.Y);
++                    BinaryPrimitives.WriteSingleLittleEndian(data.AsSpan(i * 12 + 8), p.Z);
++                }
++            }
++            else if (RdsReader.ElementLayout(dataType, out components, out var size, out dtype))
++            {
++                var element = components * size;
++                data = new byte[order.Count * element];
++                for (var i = 0; i < order.Count; i++)
++                {
++                    rds.CopyLittleEndian(s, order[i], data.AsSpan(i * element, element));
++                }
++            }
++            else
++            {
++                if (_skipped.Add($"{renderType} {dataType}"))
++                {
++                    Console.WriteLine($"  dr2mesh: stream {renderType} {dataType} not dumped (data type not handled)");
++                }
++
++                streams.Add(new { render_type = renderType, ordinal, data_type = dataType, skipped = "data type not handled" });
++                continue;
++            }
++
++            streams.Add(new { render_type = renderType, ordinal, data_type = dataType, dtype, components, space, offset = Write(data) });
++        }
++
++        if (!_primitives.TryGetValue(mesh, out var list))
++        {
++            _primitives[mesh] = list = [];
++            _meshOrder.Add(mesh);
++        }
++
++        list.Add(new
++        {
++            material,
++            vertex_count = order.Count,
++            triangle_count = triangles.Count,
++            indices = new { dtype = "u4", offset = Write(indices) },
++            streams,
++        });
++    }
++
++    private long Write(byte[] data)
++    {
++        var pad = (int)((16 - _bin.Position % 16) % 16);
++        if (pad > 0)
++        {
++            _bin.Write(new byte[pad]);
++        }
++
++        var offset = _bin.Position;
++        _bin.Write(data);
++        return offset;
++    }
++
++    public void Save()
++    {
++        var doc = new
++        {
++            format = "dr2mesh/1",
++            coordinates = "DR2: metres, +Y up, right-handed; Vertex and Normal in world space, other streams as stored",
++            bin = Path.GetFileName(_bin.Name),
++            bin_bytes = _bin.Position,
++            meshes = _meshOrder.Select(m => new { name = m, primitives = _primitives[m] }),
++        };
++        File.WriteAllText(_json, JsonSerializer.Serialize(doc, new JsonSerializerOptions { WriteIndented = true }));
++        _bin.Flush();
++    }
++
++    public void Dispose() => _bin.Dispose();
++}
+diff --git a/tools/dr2-extract/RdsReader.cs b/tools/dr2-extract/RdsReader.cs
+index 2fdd715..76ba4d9 100644
+--- a/tools/dr2-extract/RdsReader.cs
++++ b/tools/dr2-extract/RdsReader.cs
+@@ -157,6 +157,64 @@ internal sealed class RdsReader
+         };
+     }
+ 
++    /// <summary>Every stream as (render type, ordinal among streams of that render type, data type), in declaration order.</summary>
++    public IReadOnlyList<(string RenderType, int Ordinal, string DataType)> Streams =>
++        _all.Select((a, i) => (a.RenderType, _all.Take(i).Count(b => b.RenderType == a.RenderType), a.Attr.DataType)).ToList();
++
++    /// <summary>
++    /// Element layout of a stream's data type for <see cref="CopyLittleEndian"/>: component count, bytes per component
++    /// and the numpy dtype of a component (little-endian); false for data types not handled.
++    /// </summary>
++    public static bool ElementLayout(string dataType, out int components, out int componentSize, out string dtype)
++    {
++        (components, componentSize, dtype) = (0, 0, "");
++        if (dataType == "uint_color_argb")
++        {
++            (components, componentSize, dtype) = (4, 1, "u1");
++            return true;
++        }
++
++        var m = System.Text.RegularExpressions.Regex.Match(dataType, @"^(float|half|short|ushort|int|uint|byte|ubyte)([1-4])?n?$");
++        if (!m.Success)
++        {
++            return false;
++        }
++
++        components = m.Groups[2].Success ? int.Parse(m.Groups[2].Value) : 1;
++        (componentSize, dtype) = m.Groups[1].Value switch
++        {
++            "float" => (4, "f4"),
++            "half" => (2, "f2"),
++            "short" => (2, "i2"),
++            "ushort" => (2, "u2"),
++            "int" => (4, "i4"),
++            "uint" => (4, "u4"),
++            "byte" => (1, "i1"),
++            _ => (1, "u1"),
++        };
++        return true;
++    }
++
++    /// <summary>Element <paramref name="v"/> of stream <paramref name="stream"/> (index into <see cref="Streams"/>),
++    /// byte-swapped to little-endian into <paramref name="dst"/>; components keep their type.</summary>
++    public void CopyLittleEndian(int stream, uint v, Span<byte> dst)
++    {
++        var a = _all[stream].Attr;
++        if (!ElementLayout(a.DataType, out var n, out var size, out _))
++        {
++            throw new NotSupportedException($"data type {a.DataType}");
++        }
++
++        var s = Span(a, v);
++        for (var c = 0; c < n; c++)
++        {
++            for (var b = 0; b < size; b++)
++            {
++                dst[c * size + b] = s[c * size + (size - 1 - b)];
++            }
++        }
++    }
++
+     private static Span<byte> Span(Attribute a, uint v) => a.Data.AsSpan((int)(a.Stride * v + a.Offset));
+ 
+     private static Vector3 ReadVector3(Attribute a, uint v)
+diff --git a/tools/dr2-extract/StageIr.cs b/tools/dr2-extract/StageIr.cs
+index 5110640..91ff23f 100644
+--- a/tools/dr2-extract/StageIr.cs
++++ b/tools/dr2-extract/StageIr.cs
+@@ -1,4 +1,4 @@
+-using System.Diagnostics;
++﻿using System.Diagnostics;
+ using System.Globalization;
+ using System.Numerics;
+ using System.Text;
+@@ -39,18 +39,27 @@ internal static partial class StageIr
+     [GeneratedRegex(@"^(?<loc>[a-z0-9_]+)_route_(?<route>\d+)$")]
+     private static partial Regex StageId();
+ 
+-    private sealed record Options(string OutRoot, float Corridor, SurfaceMap SurfaceMap, bool Render, GroundBakeOptions? Bake);
++    private sealed record Options(string OutRoot, float Corridor, SurfaceMap SurfaceMap, bool Render, GroundBakeOptions? Bake,
++        MeshOutput MeshOutput = MeshOutput.Glb, float ObjectsCorridor = 0);
+ 
+     public static async Task<int> Run(string[] args)
+     {
+         var root = Program.Option(args, "--dr2") ?? Dr2Install.DefaultRoot;
+         var outRoot = Program.Option(args, "--out") ?? Path.Combine("work", "ir");
+         var cache = Program.Option(args, "--cache") ?? Path.Combine("work", "dr2", "cache");
+-        var corridorM = float.Parse(Program.Option(args, "--corridor") ?? "250", CultureInfo.InvariantCulture);
++        var corridorM = float.Parse(Program.Option(args, "--corridor") ?? "0", CultureInfo.InvariantCulture);
+         var options = new Options(outRoot, corridorM,
+             SurfaceMap.Load(Program.Option(args, "--surface-map") ?? Path.Combine("config", "surface-map.toml")),
+             args.Contains("--render"),
+-            args.Contains("--bake-ground") ? GroundBakeOptions.Parse(args, corridorM) : null);
++            args.Contains("--bake-ground") ? GroundBakeOptions.Parse(args, corridorM) : null,
++            (Program.Option(args, "--mesh-format") ?? "glb") switch
++            {
++                "glb" => MeshOutput.Glb,
++                "raw" => MeshOutput.Raw,
++                "both" => MeshOutput.Both,
++                var f => throw new ArgumentException($"--mesh-format {f}: glb, raw or both"),
++            },
++            float.Parse(Program.Option(args, "--objects-corridor") ?? "0", CultureInfo.InvariantCulture));
+         var install = await Dr2Install.OpenAsync(root, cache);
+ 
+         if (args.Contains("--all"))
+@@ -204,29 +213,58 @@ internal static partial class StageIr
+         if (options.Render)
+         {
+             Console.WriteLine("exporting terrain render mesh (tracksplit.pssg)...");
+-            var pssg = PssgCommands.Open(await install.FetchAsync($"{locDir}/tracksplit.pssg"));
++            // tracksplit.pssg is the location-wide terrain; some locations (Greece) keep the rest of a route's terrain in
++            // <route>/routesplit.pssg (same SHADOWCASTING_i_j / LOW_i_j tiers): its tiers go to <file>_route.glb
++            var splitSources = new List<(string Path, string Suffix)> { ($"{locDir}/tracksplit.pssg", "") };
++            if (install.Exists($"{routeDir}/routesplit.pssg"))
++            {
++                splitSources.Add(($"{routeDir}/routesplit.pssg", "_route"));
++            }
++
++            foreach (var (splitPath, suffix) in splitSources)
++            {
++            var pssg = PssgCommands.Open(await install.FetchAsync(splitPath));
++            if (suffix.Length > 0)
++            {
++                Console.WriteLine("exporting route terrain render mesh (routesplit.pssg)...");
++            }
++            // The render tiers are exported whole (no corridor crop): a crop left large parts of the map missing.
+             // tracksplit.pssg tiers: SHADOWCASTING_i_j = full-detail terrain, DECAL_i_j = road decals over it,
+-            // LOW_i_j = low LOD of the same area, NONLOD_i_j = distant vista ring.
+-            foreach (var (file, kind, prefix, crop) in new[]
++            // LOW_i_j = low LOD of the same area, HIGH_i_j = road-side tiles (terrain_road.fx), LAND_i_j = bounding volumes only (no mesh), NONLOD_i_j = distant vista ring.
++            foreach (var (file0, kind, prefix, crop) in new[]
+                      {
+-                         ("terrain", "terrain_detail", "SHADOWCASTING_", true),
+-                         ("terrain_decals", "terrain_decals", "DECAL_", true),
+-                         ("terrain_low", "terrain_low_lod", "LOW_", true),
++                         ("terrain", "terrain_detail", "SHADOWCASTING_", false),
++                         ("terrain_decals", "terrain_decals", "DECAL_", false),
++                         ("terrain_low", "terrain_low_lod", "LOW_", false),
++                         ("terrain_high", "terrain_high", "HIGH_", false),
+                          ("vista", "vista", "NONLOD_", false),
+                      })
+             {
++                var file = file0 + suffix;
+                 var glb = Path.Combine(outDir, "render", file + ".glb");
+-                var result = PssgMeshExport.Export(pssg, glb, crop ? inCorridor.Contains : null, prefix);
++                var result = PssgMeshExport.Export(pssg, glb, crop ? inCorridor.Contains : null, prefix, options.MeshOutput);
++                if (suffix.Length > 0 && result.Triangles == 0)
++                {
++                    foreach (var f in Directory.GetFiles(Path.Combine(outDir, "render"), file + ".*"))
++                    {
++                        File.Delete(f);
++                    }
++                    continue;
++                }
+                 File.WriteAllText(Path.ChangeExtension(glb, ".materials.json"),
+                     JsonSerializer.Serialize(result.Materials.Where(x => x.Triangles > 0), Json.Options));
+                 Console.WriteLine($"render/{file}.glb: {result.Triangles} triangles, {result.RenderNodes} nodes");
++                if (result.Skipped.Count > 0)
++                {
++                    Console.WriteLine($"  skipped in {file}: {result.Skipped.Count} (e.g. {string.Join("; ", result.Skipped.Take(3))})");
++                }
+                 renderTriangles += result.Triangles;
+                 renderEntries.Add(new
+                 {
+                     file = $"render/{file}.glb",
+                     kind,
+                     materials = $"render/{file}.materials.json",
+-                    source = $"{locDir}/tracksplit.pssg",
++                    source = splitPath,
+                     nodes = prefix + "i_j",
+                     corridor_m = crop ? corridor : (float?)null,
+                     triangles = result.Triangles,
+@@ -234,6 +272,7 @@ internal static partial class StageIr
+                     bounds = Bounds(result.Min, result.Max),
+                 });
+             }
++            }
+         }
+ 
+         object? groundBake = null;
+@@ -255,8 +294,12 @@ internal static partial class StageIr
+             }
+         }
+ 
+-        var objects = await BuildObjects(install, st, inCorridor, options, outDir, ground.Cells);
++        // objects and trees can use a wider corridor than the ground (--objects-corridor <m>): forests reach far past the road
++        var objectsCorridor = corridor > 0 && options.ObjectsCorridor > corridor
++            ? new RouteCorridor(progress.Gates.Select(g => g.Crossing).ToList(), options.ObjectsCorridor) : inCorridor;
++        var objects = await BuildObjects(install, st, objectsCorridor, options, outDir, ground.Cells, surfaces);
+         renderTriangles += objects?.RenderTriangles ?? 0;
++        var groundCover = await GroundCover.Build(install, st, inCorridor.Contains, options.Render, options.MeshOutput, outDir);
+ 
+         // Pacenotes: distanceAlongTrack is metres from the start line (see docs/dr2-formats.md).
+         var tokens = codriver?.Calls.SelectMany((c, i) => PacenoteNormalizer.Normalize(c, i)).ToList() ?? [];
+@@ -269,8 +312,16 @@ internal static partial class StageIr
+         RouteMapFit? routeMap = null;
+         if (install.Exists(RouteMapCheck.MapPath(id)))
+         {
+-            routeMap = RouteMapCheck.Fit(await install.FetchAsync(RouteMapCheck.MapPath(id)), RouteMapCheck.StagePolyline(progress),
+-                RouteMapCheck.MapPath(id));
++            try
++            {
++                routeMap = RouteMapCheck.Fit(await install.FetchAsync(RouteMapCheck.MapPath(id)), RouteMapCheck.StagePolyline(progress),
++                    RouteMapCheck.MapPath(id));
++            }
++            catch (InvalidDataException e)
++            {
++                // the menu map is only a cross-check; some (DirtFish / twin_peaks) carry no route line
++                Console.Error.WriteLine($"warning: route map check skipped: {e.Message}");
++            }
+         }
+ 
+         object? resetLines = null;
+@@ -417,6 +468,7 @@ internal static partial class StageIr
+                 };
+             }).ToList(),
+             ["objects"] = objects?.Json,
++            ["ground_cover"] = groundCover,
+             ["render"] = renderEntries,
+             ["ground_bake"] = groundBake,
+             ["validation"] = new
+@@ -469,7 +521,8 @@ internal static partial class StageIr
+     private static Dictionary<string, ShapeProps>? _physParams;
+ 
+     private static async Task<ObjectsResult?> BuildObjects(Dr2Install install, StageRef st, RouteCorridor inCorridor,
+-        Options options, string outDir, List<GroundCell> cells)
++        Options options, string outDir, List<GroundCell> cells,
++        Dictionary<string, SurfaceMaterial> surfaceRecords)
+     {
+         var ensPath = $"{st.RouteDir}/objects.ens";
+         if (!install.Exists(ensPath))
+@@ -481,6 +534,93 @@ internal static partial class StageIr
+         _physParams ??= StageObjects.LoadPhysParams(await install.FetchAsync(physPath));
+         var all = StageObjects.LoadInstances(await install.FetchAsync(ensPath), out var cloth);
+         var instances = all.Where(i => inCorridor.Contains(i.World.Translation)).ToList();
++        var ensCount = instances.Count;
++
++        // trees.bin / ornaments.bin: the location's mass placements (forest trees and bushes, wire fences, posts,
++        // parked vehicles...), outside objects.ens. They name templates of the same library as objects.ens.
++        var libFile = all.GroupBy(i => i.TemplateFile).OrderByDescending(g => g.Count()).Select(g => g.Key).FirstOrDefault()
++                      ?? "route_objecttypes.pssg";
++        var fallbackPssg = new Dictionary<string, string>(StringComparer.Ordinal);
++        var placementStats = new Dictionary<string, object>();
++        var near = new HashSet<(string, int, int)>();
++        foreach (var i in instances)
++        {
++            near.Add((i.Template, (int)MathF.Floor(i.World.Translation.X), (int)MathF.Floor(i.World.Translation.Z)));
++        }
++
++        bool Duplicate(string template, Vector3 p)
++        {
++            var (x, z) = ((int)MathF.Floor(p.X), (int)MathF.Floor(p.Z));
++            for (var dx = -1; dx <= 1; dx++)
++            {
++                for (var dz = -1; dz <= 1; dz++)
++                {
++                    if (near.Contains((template, x + dx, z + dz)))
++                    {
++                        return true;
++                    }
++                }
++            }
++
++            return false;
++        }
++
++        foreach (var (kind, bin, refsXml, pssg) in new[]
++                 {
++                     ("trees", "trees.bin", "trees_references.xml", "trees.pssg"),
++                     ("ornaments", "ornaments.bin", "ornaments_references.xml", "route_objects.pssg"),
++                 })
++        {
++            var binPath = $"{st.RouteDir}/{bin}";
++            var refsPath = install.Exists($"{st.RouteDir}/{refsXml}") ? $"{st.RouteDir}/{refsXml}" : $"{st.LocDir}/{refsXml}";
++            if (!install.Exists(binPath) || !install.Exists(refsPath))
++            {
++                continue;
++            }
++
++            try
++            {
++                var r = BinPlacements.Load(await install.FetchAsync(binPath), BinPlacements.LoadReferences(await install.FetchAsync(refsPath)));
++                int inCorr = 0, dup = 0, tiles = 0;
++                foreach (var (p, n) in r.Placements.Select((p, n) => (p, n)))
++                {
++                    if (p.Name.StartsWith("axed_", StringComparison.Ordinal))
++                    {
++                        tiles++;   // pre-merged distant forest tiles, a far LOD of the single trees
++                        continue;
++                    }
++
++                    if (!inCorridor.Contains(p.World.Translation))
++                    {
++                        continue;
++                    }
++
++                    inCorr++;
++                    if (Duplicate(p.Name, p.World.Translation))
++                    {
++                        dup++;
++                        continue;
++                    }
++
++                    fallbackPssg.TryAdd(p.Name, pssg);
++                    instances.Add(new ObjectInstance($"{kind}_{n:D5}", bin, libFile, p.Name, p.World, null));
++                }
++
++                placementStats[kind] = new
++                {
++                    source = binPath, references = refsPath, records = r.Records, degenerate = r.Degenerate, stride = r.Stride,
++                    matrix_offset = r.MatrixOffset, error = r.Error, in_corridor = inCorr,
++                    same_as_objects_ens = dup, far_lod_tiles_skipped = tiles, added = inCorr - dup,
++                };
++                Console.WriteLine($"{bin}: {r.Records} records (stride {r.Stride}), {r.Degenerate} degenerate, {inCorr} in corridor, " +
++                                  $"{dup} already in objects.ens, {tiles} far-LOD tiles skipped{(r.Error is null ? "" : $"; {r.Error}")}");
++            }
++            catch (Exception ex) when (ex is InvalidDataException or IOException or System.Xml.XmlException or ArgumentException)
++            {
++                placementStats[kind] = new { source = binPath, error = ex.Message };
++                Console.Error.WriteLine($"warning: {bin}: {ex.Message}");
++            }
++        }
+ 
+         string Resolve(string file) =>
+             install.Exists($"{st.RouteDir}/{file}") ? $"{st.RouteDir}/{file}"
+@@ -499,6 +639,23 @@ internal static partial class StageIr
+             }
+         }
+ 
++        // A trees.bin / ornaments.bin name with no template: render-only, straight from the location's mesh library.
++        var fallbackTemplates = new List<string>();
++        foreach (var i in instances.Skip(ensCount))
++        {
++            var key = $"{i.TemplateFile}#{i.Template}";
++            if (!templates.ContainsKey(key))
++            {
++                // The model is a "<name> Root" node, in the route's or the location's mesh library: the first file
++                // that has it wins ('|' separates the alternatives; see the render loop).
++                var pssg = fallbackPssg[i.Template];
++                var uri = string.Join('|', new[] { pssg, "route_objects.pssg", "objects.pssg", "trees.pssg", "route_patchup_ot.pssg" }
++                    .Distinct().Select(f => $"{f}#{i.Template}"));
++                templates[key] = new ObjectTemplate(i.Template, $"{pssg} (no template in {i.TemplateFile})", [], [uri], 0, 0);
++                fallbackTemplates.Add(i.Template);
++            }
++        }
++
+         var missingTemplates = instances.Select(i => $"{i.TemplateFile}#{i.Template}").Where(k => !templates.ContainsKey(k)).Distinct().ToList();
+         if (missingTemplates.Count > 0)
+         {
+@@ -506,26 +663,37 @@ internal static partial class StageIr
+         }
+ 
+         var used = instances.Select(i => templates[$"{i.TemplateFile}#{i.Template}"]).Distinct().ToList();
+-        var unmapped = used.SelectMany(t => t.Shapes.Select(s => s.Props)).Distinct()
+-            .Where(p => used.Any(t => t.Shapes.Any(s => s.Props == p && options.SurfaceMap.Wall(t.Id, p) is null))).Order().ToList();
++        // Only objects.ens templates must have every shape class mapped; a placement-only template with an unmapped
++        // class keeps its render mesh and loses that collision shape (reported).
++        var ensUsed = instances.Take(ensCount).Select(i => templates[$"{i.TemplateFile}#{i.Template}"]).Distinct().ToList();
++        var unmapped = ensUsed.SelectMany(t => t.Shapes.Select(s => s.Props)).Distinct()
++            .Where(p => ensUsed.Any(t => t.Shapes.Any(s => s.Props == p && options.SurfaceMap.Wall(t.Id, p) is null))).Order().ToList();
++        var unmappedPlacement = new SortedSet<string>(StringComparer.Ordinal);
+         if (unmapped.Count > 0)
+         {
+             throw new InvalidDataException(
+                 $"unmapped DR2 object shape class(es) {string.Join(", ", unmapped.Select(c => $"'{c}'"))}; add them to [walls] in {options.SurfaceMap.Path}");
+         }
+ 
+-        var unknownKinds = used.SelectMany(t => t.Shapes).Where(s => s.Kind is not ("box" or "cylinder" or "cone" or "sphere" or "vcquadtree"))
++        var unknownKinds = used.SelectMany(t => t.Shapes).Where(s => s.Kind is not ("box" or "cylinder" or "cone" or "sphere" or "capsule" or "vcquadtree"))
+             .Select(s => s.Kind).Distinct().ToList();
+ 
+         // World-space collision primitives.
+         var world = new List<(Matrix4x4 World, string Wall, ObjectShape Shape)>();
+         var meshShapes = new List<object>();
++        var drivable = new List<(Matrix4x4 World, string File)>();
+         foreach (var inst in instances)
+         {
+             var template = templates[$"{inst.TemplateFile}#{inst.Template}"];
+             foreach (var shape in template.Shapes)
+             {
+-                var wall = options.SurfaceMap.Wall(template.Id, shape.Props)!;
++                var wall = options.SurfaceMap.Wall(template.Id, shape.Props);
++                if (wall is null)
++                {
++                    unmappedPlacement.Add(shape.Props);
++                    continue;
++                }
++
+                 if (wall == SurfaceMap.NoCollision)
+                 {
+                     continue;
+@@ -534,6 +702,7 @@ internal static partial class StageIr
+                 if (shape.Kind == "vcquadtree")
+                 {
+                     meshShapes.Add(new { instance = inst.Id, template = template.Id, file = shape.MeshFile, acr_wall = wall, transform = M(shape.Local * inst.World) });
++                    drivable.Add((shape.Local * inst.World, shape.MeshFile ?? throw new InvalidDataException($"{template.Id}: vcquadtree shape without a mesh file")));
+                     continue;
+                 }
+ 
+@@ -542,7 +711,51 @@ internal static partial class StageIr
+         }
+ 
+         var collisionTriangles = StageObjects.WriteCollisionGlb(world, Path.Combine(outDir, "objects_collision.glb"));
+-        Console.WriteLine($"objects: {instances.Count}/{all.Count} instances in corridor, {used.Count} templates, " +
++        // The same primitives with DR2's own material code of each shape (surface_materials.xml) as the glTF material:
++        // the file above carries Assetto Corsa Rally's wall names (read by acr-ref). A code without a record stops the run.
++        StageObjects.WriteCollisionGlb(world.Select(w => (w.World, w.Shape.Material ?? "", w.Shape)),
++            Path.Combine(outDir, "objects_collision_dr2.glb"));
++        var objectSurfaces = world.GroupBy(w => w.Shape.Material ?? "").OrderBy(g => g.Key, StringComparer.Ordinal)
++            .ToDictionary(g => g.Key, g => new
++            {
++                primitives = g.Count(),
++                dr2 = surfaceRecords.TryGetValue(g.Key, out var record)
++                    ? record : throw new InvalidDataException($"surface_materials.xml has no record for object shape code '{g.Key}'"),
++            });
++
++        // Mesh collision shapes (vcquadtree): the cells of route_N/drivable_entities.jpk, in the shape's space, with DR2's own
++        // surface codes per triangle. Written in world space to drivable_collision.glb; a missing cell stops the run.
++        var drivableTriangles = new List<GroundTriangle>();
++        var drivablePath = $"{st.RouteDir}/drivable_entities.jpk";
++        if (drivable.Count > 0)
++        {
++            if (!install.Exists(drivablePath))
++            {
++                throw new InvalidDataException($"{drivable.Count} mesh collision shapes but no {drivablePath}");
++            }
++
++            var entities = Dr2Ground.ReadJpk(await install.FetchAsync(drivablePath)).Cells
++                .ToDictionary(c => c.Name, StringComparer.OrdinalIgnoreCase);
++            foreach (var (matrix, file) in drivable)
++            {
++                if (!entities.TryGetValue(file, out var cell))
++                {
++                    throw new InvalidDataException($"{drivablePath}: no entry {file}");
++                }
++
++                drivableTriangles.AddRange(cell.Triangles.Select(t => t with
++                {
++                    A = Vector3.Transform(t.A, matrix), B = Vector3.Transform(t.B, matrix), C = Vector3.Transform(t.C, matrix),
++                }));
++            }
++
++            GroundGltf.Write(drivableTriangles, Path.Combine(outDir, "drivable_collision.glb"));
++        }
++
++        var drivableSurfaces = drivableTriangles.GroupBy(t => t.Material).OrderBy(g => g.Key)
++            .ToDictionary(g => g.Key, g => new { triangles = g.Count(), dr2 = surfaceRecords.TryGetValue(g.Key, out var record)
++            ? record : throw new InvalidDataException($"surface_materials.xml has no record for drivable code {g.Key}") });
++        Console.WriteLine($"objects: {ensCount}/{all.Count} objects.ens instances in corridor + {instances.Count - ensCount} placements, {used.Count} templates, " +
+                           $"{world.Count} primitives -> objects_collision.glb ({collisionTriangles} triangles)");
+ 
+         // Render prototypes (one glTF node per template, template space).
+@@ -571,8 +784,19 @@ internal static partial class StageIr
+                 var nodes = new List<PssgNode>();
+                 foreach (var uri in t.Renderables)
+                 {
+-                    var (file, node) = (uri[..uri.IndexOf('#')], uri[(uri.IndexOf('#') + 1)..]);
+-                    if ((await Pssg(file))?.TryGetObject<PssgNode>(node.AsMemory()) is { } n)
++                    PssgNode? n = null;
++                    foreach (var alt in uri.Split('|'))
++                    {
++                        var (file, node) = (alt[..alt.IndexOf('#')], alt[(alt.IndexOf('#') + 1)..]);
++                        var pf = await Pssg(file);
++                        n = pf?.TryGetObject<PssgNode>(node.AsMemory()) ?? pf?.TryGetObject<PssgNode>($"{node} Root".AsMemory());
++                        if (n is not null)
++                        {
++                            break;
++                        }
++                    }
++
++                    if (n is not null)
+                     {
+                         // trees.pssg: the renderable is the rigid-body node; the mesh is its LOD sibling under the
+                         // same "<name> Root".
+@@ -592,7 +816,14 @@ internal static partial class StageIr
+             }
+ 
+             var glb = Path.Combine(outDir, "render", "objects.glb");
+-            var (result, protoStats) = PssgMeshExport.ExportPrototypes(prototypes, glb);
++            var lodValues = new Dictionary<string, List<float>>();
++            var (result, protoStatsAll) = PssgMeshExport.ExportPrototypes(prototypes, glb, options.MeshOutput, lodValues: lodValues);
++            // "<template>@lod<k>" meshes are the lower levels of detail: kept apart from the per-template stats
++            var protoStats = protoStatsAll.Where(kv => !kv.Key.Contains("@lod", StringComparison.Ordinal)).ToDictionary(kv => kv.Key, kv => kv.Value);
++            var lodStats = protoStatsAll.Where(kv => kv.Key.Contains("@lod", StringComparison.Ordinal)).ToDictionary(kv => kv.Key, kv => kv.Value.Triangles);
++            File.WriteAllText(Path.Combine(outDir, "render", "objects.lods.json"), JsonSerializer.Serialize(
++                new { notes = "lod_values[template] = the 'lod' attribute of each LODRENDERINSTANCELIST (index 0 = the most detailed mesh, template; k>=1 = '<template>@lod<k>'); triangles = triangles of each '@lod' mesh",
++                      lod_values = lodValues.ToDictionary(kv => kv.Key, kv => kv.Value.Select(v => float.IsNaN(v) ? (float?)null : v).ToList()), triangles = lodStats }, Json.Options));
+             File.WriteAllText(Path.ChangeExtension(glb, ".materials.json"),
+                 JsonSerializer.Serialize(result.Materials.Where(x => x.Triangles > 0), Json.Options));
+             renderTriangles = result.Triangles;
+@@ -628,9 +859,16 @@ internal static partial class StageIr
+         var json = new
+         {
+             sources = new { instances = ensPath, templates = templateSources, shape_classes = physPath },
+-            corridor_m = options.Corridor,
++            corridor_m = options.Corridor > 0 && options.ObjectsCorridor > options.Corridor ? options.ObjectsCorridor : options.Corridor,   // 0 = not cropped
+             instances_total = all.Count,
+-            instances_in_corridor = instances.Count,
++            instances_in_corridor = ensCount,
++            placements = new
++            {
++                notes = "trees.bin / ornaments.bin placements in the corridor, appended to instances with kind = the file name",
++                files = placementStats,
++                render_only_templates = fallbackTemplates.Distinct().Order().ToList(),
++                unmapped_shape_classes_without_collision = unmappedPlacement.ToList(),
++            },
+             cloth_instances_skipped = cloth,
+             unknown_shape_kinds = unknownKinds,
+             collision = new
+@@ -646,6 +884,15 @@ internal static partial class StageIr
+                     primitives = kv.Value,
+                 }).ToList(),
+                 mesh_shapes = meshShapes,
++                dr2 = new { file = "objects_collision_dr2.glb", surfaces = objectSurfaces },
++                drivable = drivable.Count == 0 ? null : new
++                {
++                    file = "drivable_collision.glb",
++                    source = drivablePath,
++                    shapes = drivable.Count,
++                    triangles = drivableTriangles.Count,
++                    surfaces = drivableSurfaces,
++                },
+             },
+             render,
+             wall_classes = used.SelectMany(t => t.Shapes.Select(s => (t, s))).GroupBy(x => x.s.Props).OrderBy(g => g.Key).Select(g => new
+@@ -772,8 +1019,17 @@ internal sealed class RouteCorridor
+     private readonly float _radius;
+     private readonly Dictionary<(int, int), List<(Vector2 A, Vector2 B)>> _grid = new();
+ 
++    private readonly bool _all;
++
++    /// <summary>radius &lt;= 0: no corridor, everything is inside (the default: nothing is cropped).</summary>
+     public RouteCorridor(IReadOnlyList<Vector3> polyline, float radius)
+     {
++        _all = radius <= 0;
++        if (_all)
++        {
++            return;
++        }
++
+         _radius = radius;
+         for (var i = 0; i + 1 < polyline.Count; i++)
+         {
+@@ -800,6 +1056,11 @@ internal sealed class RouteCorridor
+ 
+     public bool Contains(Vector3 p)
+     {
++        if (_all)
++        {
++            return true;
++        }
++
+         if (!_grid.TryGetValue((Cell(p.X), Cell(p.Z)), out var segments))
+         {
+             return false;
+diff --git a/tools/dr2-extract/StageObjects.cs b/tools/dr2-extract/StageObjects.cs
+index 0226d0d..25c1046 100644
+--- a/tools/dr2-extract/StageObjects.cs
++++ b/tools/dr2-extract/StageObjects.cs
+@@ -230,6 +230,50 @@ internal static class StageObjects
+ 
+                 break;
+             }
++            case "capsule":
++            {
++                // axis along local Y like the cylinder; "height" is taken as the straight part, without the round ends
++                // (user-approved assumption: with the ends fra_boulder_a is 1.09 m long, its render mesh 1.19 m)
++                var (r, half) = (D("radius"), D("height") / 2);
++                var rings = segments / 4;
++                // profile from the bottom pole to the top pole: (radius, y) per ring
++                var profile = new List<(float R, float Y)>();
++                for (var k = 0; k <= rings; k++)
++                {
++                    var a = MathF.PI / 2 * k / rings;
++                    profile.Add((r * MathF.Sin(a), -half - r * MathF.Cos(a)));
++                }
++
++                for (var k = rings; k >= 0; k--)
++                {
++                    var a = MathF.PI / 2 * k / rings;
++                    profile.Add((r * MathF.Sin(a), half + r * MathF.Cos(a)));
++                }
++
++                Vector3 P(int ring, int seg)
++                {
++                    var theta = 2 * MathF.PI * seg / segments;
++                    return new Vector3(profile[ring].R * MathF.Cos(theta), profile[ring].Y, profile[ring].R * MathF.Sin(theta));
++                }
++
++                for (var ring = 0; ring < profile.Count - 1; ring++)
++                {
++                    for (var seg = 0; seg < segments; seg++)
++                    {
++                        if (ring < profile.Count - 2)
++                        {
++                            yield return (P(ring, seg), P(ring + 1, seg + 1), P(ring + 1, seg));
++                        }
++
++                        if (ring > 0)
++                        {
++                            yield return (P(ring, seg), P(ring, seg + 1), P(ring + 1, seg + 1));
++                        }
++                    }
++                }
++
++                break;
++            }
+             case "sphere":
+             {
+                 var r = D("radius");
+diff --git a/tools/dr2-extract/StageTextures.cs b/tools/dr2-extract/StageTextures.cs
+index 3348d77..64d12ec 100644
+--- a/tools/dr2-extract/StageTextures.cs
++++ b/tools/dr2-extract/StageTextures.cs
+@@ -40,10 +40,10 @@ internal static partial class StageTextures
+         refs = refs.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+ 
+         var files = refs.Where(r => r.IndexOf('#') > 0).SelectMany(r => r[..r.IndexOf('#')].Split('|'))
+-            .Append("tracksplit.pssg")
++            .Append("tracksplit.pssg").Append("routesplit.pssg")
+             .Concat(install.List($"{st.RouteDir}/").Concat(install.List($"{st.LocDir}/"))
+                 .Where(p => p.EndsWith(".pssg", StringComparison.OrdinalIgnoreCase)
+-                            && (p.Contains("textures", StringComparison.OrdinalIgnoreCase) || p.EndsWith("/patchup_ot.pssg", StringComparison.OrdinalIgnoreCase))
++                            && (p.Contains("textures", StringComparison.OrdinalIgnoreCase) || p.EndsWith("patchup_ot.pssg", StringComparison.OrdinalIgnoreCase))
+                             && p.Count(c => c == '/') <= st.RouteDir.Count(c => c == '/') + 1)
+                 .Select(p => p[(p.LastIndexOf('/') + 1)..]))
+             .Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+@@ -65,15 +65,35 @@ internal static partial class StageTextures
+ 
+         var outDir = Path.Combine(irDir, "textures");
+         Directory.CreateDirectory(outDir);
++        WriteTextureScaling(sources, Path.Combine(outDir, "texture_scaling.json"));
+         var missing = new List<string>();
+         var failed = new List<string>();
+         int written = 0;
++        // "sponsor_pack_x.pssg|sponsor_fallback.pssg#name": DR2 names a per-event sponsor pack and a fallback. No
++        // sponsor_pack file exists in the install (which pack the game puts there is not decoded), so these textures come
++        // from the fallback the reference itself names, in the shared tracks/sponsors/ of game\game.nefs.
++        const string Fallback = "sponsor_fallback.pssg";
++        PssgFile? fallback = null;
++        var fromFallback = new List<string>();
++        if (refs.Any(IsSponsor))
++        {
++            await install.OpenLocationAsync(Path.Combine(install.Root, "game", "game.nefs"));
++            fallback = PssgCommands.Open(await install.FetchAsync($"tracks/sponsors/{Fallback}"));
++        }
++
++        static bool IsSponsor(string r) => r.IndexOf('#') is var i and > 0 && r[..i].Split('|').Contains(Fallback);
++
+         foreach (var reference in refs)
+         {
+             var name = reference[(reference.IndexOf('#') + 1)..];
+             // several sources can hold the same name (e.g. a 4x4 stand-in next to the full texture): take the largest
+             var texture = sources.Select(s => s.TryGetObject<PssgTexture>(name.AsMemory())).Where(t => t is not null)
+                 .MaxBy(t => (long)t!.Width * t.Height);
++            if (IsSponsor(reference) && fallback!.TryGetObject<PssgTexture>(name.AsMemory()) is { } own)
++            {
++                texture = own;
++                fromFallback.Add(reference);
++            }
+             if (texture is null) { missing.Add(reference); continue; }
+             var target = Path.Combine(outDir, Path.ChangeExtension(name, ".dds"));
+             if (texture.ImageBlockCount > 1 && texture.ImageBlocks.All(b => b.TypeName == "Raw"))
+@@ -99,12 +119,52 @@ internal static partial class StageTextures
+                 failed.Add($"{reference}: {e.Message}");
+             }
+         }
+-        Console.WriteLine($"stage-textures {id}: {refs.Count} referenced, {written} written to {outDir}, {missing.Count} not found, {failed.Count} failed");
++        File.WriteAllText(Path.Combine(outDir, "sponsor_fallback.json"), JsonSerializer.Serialize(
++            new { source = $"game/game.nefs tracks/sponsors/{Fallback}", references = fromFallback.Order(StringComparer.Ordinal) }, Json.Options));
++        Console.WriteLine($"  {fromFallback.Count} sponsor textures from {Fallback}");
++        Console.WriteLine($"stage-textures {id}: {refs.Count} referenced,{written} written to {outDir}, {missing.Count} not found, {failed.Count} failed");
+         foreach (var x in missing.Take(30)) Console.WriteLine($"  missing {x}");
+         foreach (var x in failed.Take(30)) Console.WriteLine($"  failed {x}");
+         return 0;
+     }
+ 
++    /// <summary>
++    /// <c>textures/texture_scaling.json</c>: the PNTEXTURESCALING object of each texture that names one (the section colour
++    /// maps ger_ral_col_a1..d4 and the vista colour map): <c>{ "&lt;texture id&gt;": { "scale": [r,g,b,a], "min": [r,g,b,a] } }</c>.
++    /// DR2 stores those maps range-compressed; the values are only recorded here (what the shader does with them is not known).
++    /// </summary>
++    private static void WriteTextureScaling(IReadOnlyList<PssgFile> sources, string path)
++    {
++        static float[] Floats(string hex)
++        {
++            var b = hex.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(x => Convert.ToByte(x, 16)).ToArray();
++            return Enumerable.Range(0, b.Length / 4).Select(i => BitConverter.ToSingle(b.Skip(i * 4).Take(4).Reverse().ToArray())).ToArray();
++        }
++        var objects = new Dictionary<string, (float[] Scale, float[] Min)>();
++        var refs = new Dictionary<string, string>();
++        void Walk(PssgElement e, string? texture = null)
++        {
++            if (e.Name == "TEXTURE") texture = e.Attributes.FirstOrDefault(a => a.Name == "id")?.DisplayValue;
++            foreach (var a in e.Attributes)
++                if (a.DisplayValue.Contains("texture_scaling_object_", StringComparison.Ordinal) && e.Name != "PNTEXTURESCALING")
++                {
++                    if (refs.Count < 2) Console.WriteLine($"  scaling ref on {e.Name}.{a.Name} = {a.DisplayValue} (texture {texture})");
++                    if (texture is not null) refs[texture] = a.DisplayValue.TrimStart('#');
++                }
++            if (e.Name == "PNTEXTURESCALING"
++                && e.Attributes.FirstOrDefault(a => a.Name == "id")?.DisplayValue is { } oid
++                && e.Attributes.FirstOrDefault(a => a.Name == "scale")?.DisplayValue is { } sc
++                && e.Attributes.FirstOrDefault(a => a.Name == "min")?.DisplayValue is { } mn)
++                objects[oid] = (Floats(sc), Floats(mn));
++            foreach (var c in e.ChildElements) Walk(c, texture);
++        }
++        foreach (var s in sources) Walk(s.RootElement);
++        var json = refs.Where(r => objects.ContainsKey(r.Value)).OrderBy(r => r.Key, StringComparer.Ordinal)
++            .ToDictionary(r => r.Key, r => new { scale = objects[r.Value].Scale, min = objects[r.Value].Min });
++        File.WriteAllText(path, JsonSerializer.Serialize(json, Json.Options));
++        Console.WriteLine($"  texture scaling: {json.Count} textures with a PNTEXTURESCALING object -> {Path.GetFileName(path)}");
++    }
++
+     /// One texture-array slice as a DX10 DDS (all mips of the slice, as stored in its image block).
+     internal static byte[] SliceDds(PssgTexture t, byte[] data)
+     {
+diff --git a/tools/dr2-extract/StageWater.cs b/tools/dr2-extract/StageWater.cs
+new file mode 100644
+index 0000000..ef77825
+--- /dev/null
++++ b/tools/dr2-extract/StageWater.cs
+@@ -0,0 +1,84 @@
++using System.Text.Json;
++using System.Text.RegularExpressions;
++using System.Xml;
++using EgoEngineLibrary.Graphics.Pssg;
++
++namespace Dr2Extract;
++
++/// <summary>
++/// <c>stage-water &lt;stage_id&gt; [--ir work/ir] [--dr2 ...] [--cache ...]</c>: the location's interactive water
++/// (<c>niwater.pssg</c>, the water surfaces in world space) written to <c>&lt;ir&gt;/&lt;stage&gt;/render/water.glb</c> with
++/// <c>water.materials.json</c>, and <c>render/water.json</c>: the patch list of <c>niwater.xml</c> and the water definitions of
++/// <c>waterdefs.xml</c> (every attribute of every <c>waterDef</c>, by type). Locations without niwater.pssg get nothing.
++/// Leaves the rest of the IR untouched.
++/// </summary>
++internal static partial class StageWater
++{
++    [GeneratedRegex(@"^(?<loc>.+)_route_(?<route>\d+)$")]
++    private static partial Regex StageId();
++
++    public static async Task<int> Run(string[] args)
++    {
++        var id = Program.Positional(args).FirstOrDefault() ?? throw new ArgumentException("stage-water <stage_id>");
++        var irDir = Path.Combine(Program.Option(args, "--ir") ?? Path.Combine("work", "ir"), id);
++        var install = await Dr2Install.OpenAsync(Program.Option(args, "--dr2") ?? Dr2Install.DefaultRoot,
++            Program.Option(args, "--cache") ?? Path.Combine("work", "dr2", "cache"));
++        var m = StageId().Match(id);
++        if (!m.Success) throw new ArgumentException($"stage id '{id}' is not <location>_route_<n>");
++        var location = m.Groups["loc"].Value;
++        var archive = install.LocationArchive(location);
++        await install.OpenLocationAsync(archive);
++        var st = new StageRef(archive, Path.GetFileNameWithoutExtension(archive).Split("__")[0], location, int.Parse(m.Groups["route"].Value));
++
++        var pssgPath = $"{st.LocDir}/niwater.pssg";
++        var renderDir = Path.Combine(irDir, "render");
++        Directory.CreateDirectory(renderDir);
++        foreach (var f in new[] { "water.glb", "water.materials.json", "water.json" })
++            File.Delete(Path.Combine(renderDir, f));
++        if (!install.Exists(pssgPath))
++        {
++            Console.WriteLine($"stage-water {id}: no niwater.pssg in {st.LocDir}");
++            return 0;
++        }
++
++        var pssg = PssgCommands.Open(await install.FetchAsync(pssgPath));
++        var glb = Path.Combine(renderDir, "water.glb");
++        var result = PssgMeshExport.Export(pssg, glb, null, null, MeshOutput.Glb);
++        File.WriteAllText(Path.Combine(renderDir, "water.materials.json"),
++            JsonSerializer.Serialize(result.Materials.Where(x => x.Triangles > 0), Json.Options));
++
++        var patches = new List<object>();
++        if (install.Exists($"{st.LocDir}/niwater.xml"))
++        {
++            var doc = StageObjects.LoadXml(await install.FetchAsync($"{st.LocDir}/niwater.xml"));
++            foreach (var p in doc.SelectNodes("//interactiveWaterPatch")!.Cast<XmlElement>())
++                patches.Add(new { index = p.GetAttribute("index"), uri = p.GetAttribute("uri"), type = p.GetAttribute("type"),
++                                  prioritise_envmap = p.GetAttribute("prioritise_envmap") });
++        }
++        var defs = new Dictionary<string, Dictionary<string, Dictionary<string, string>>>();
++        if (install.Exists($"{st.LocDir}/waterdefs.xml"))
++        {
++            var doc = StageObjects.LoadXml(await install.FetchAsync($"{st.LocDir}/waterdefs.xml"));
++            foreach (var d in doc.SelectNodes("//waterDef")!.Cast<XmlElement>())
++            {
++                var byVersion = new Dictionary<string, Dictionary<string, string>>();
++                foreach (var v in d.ChildNodes.OfType<XmlElement>())
++                    byVersion[v.Name] = v.Attributes.Cast<XmlAttribute>().ToDictionary(a => a.Name, a => a.Value);
++                defs[d.GetAttribute("type")] = byVersion;
++            }
++        }
++        File.WriteAllText(Path.Combine(renderDir, "water.json"), JsonSerializer.Serialize(new
++        {
++            source = pssgPath,
++            file = "render/water.glb",
++            materials = "render/water.materials.json",
++            triangles = result.Triangles,
++            nodes = result.RenderNodes,
++            bounds = new { min = new[] { result.Min.X, result.Min.Y, result.Min.Z }, max = new[] { result.Max.X, result.Max.Y, result.Max.Z } },
++            patches,
++            water_defs = defs,
++        }, Json.Options));
++        Console.WriteLine($"stage-water {id}: {result.Triangles} triangles, {result.RenderNodes} nodes, {patches.Count} patches, {defs.Count} water types -> render/water.glb");
++        return 0;
++    }
++}
+diff --git a/tools/dr2-extract/VegetationProbe.cs b/tools/dr2-extract/VegetationProbe.cs
+new file mode 100644
+index 0000000..0033c03
+--- /dev/null
++++ b/tools/dr2-extract/VegetationProbe.cs
+@@ -0,0 +1,143 @@
++using System.Text;
++using System.Text.RegularExpressions;
++
++namespace Dr2Extract;
++
++/// <summary>
++/// <c>vegetation-probe &lt;stage_id&gt; --out &lt;dir&gt; [--dr2 ...] [--cache ...]</c>: what a stage's grass, ground cover
++/// and render-only vegetation are made of, for decoding them later. Writes to &lt;out&gt;:
++/// <list type="bullet">
++/// <item><c>files.tsv</c>: every file of the location and route folders (path, size), vegetation or not;</item>
++/// <item><c>raw/</c>: copies of the small undecoded vegetation files (<c>*.grs</c>, <c>trees.bin</c>,
++/// <c>ornaments.bin</c>, <c>crowd_*.bin</c>, vegetation XML), at most 16 MB each, 64 MB in all;</item>
++/// <item><c>&lt;name&gt;.pssg.txt</c>: the element tree of each vegetation PSSG (<c>ground_cover.pssg</c>,
++/// <c>trees.pssg</c>...), as <c>pssg-info</c> prints it, and <c>&lt;name&gt;.pssg.ids.txt</c>, the ids of its scene
++/// nodes. No texture or mesh data is copied.</item>
++/// <item>also: <c>route_objects.pssg</c> (ornament meshes?) as a PSSG, <c>route_objecttypes.pssg</c> (the object
++/// template library, XML) as a raw copy; a file over the size limit gets its first 4 MB (<c>.head</c>) and last
++/// 256 KB (<c>.tail</c>) copied instead.</item>
++/// </list>
++/// </summary>
++internal static partial class VegetationProbe
++{
++    [GeneratedRegex(@"^(?<loc>.+)_route_(?<route>\d+)$")]
++    private static partial Regex StageId();
++
++    [GeneratedRegex(@"grass|ground_?cover|tree|ornament|foliage|veg|flora|crowd|\.grs$", RegexOptions.IgnoreCase)]
++    private static partial Regex Vegetation();
++
++    [GeneratedRegex(@"^route_objects\.pssg$|^route_objecttypes\.pssg$|^objects\.pssg$|^route_patchup_ot\.pssg$", RegexOptions.IgnoreCase)]
++    private static partial Regex Extra();
++
++    private static bool Wanted(string p) => Vegetation().IsMatch(Path.GetFileName(p)) || Extra().IsMatch(Path.GetFileName(p));
++
++    private const long Head = 4L << 20, Tail = 256L << 10;
++
++    private const long MaxFile = 16L << 20, MaxTotal = 64L << 20;
++
++    public static async Task<int> Run(string[] args)
++    {
++        var id = Program.Positional(args).FirstOrDefault() ?? throw new ArgumentException("vegetation-probe <stage_id> --out <dir>");
++        var outDir = Program.Option(args, "--out") ?? throw new ArgumentException("vegetation-probe needs --out <dir>");
++        var install = await Dr2Install.OpenAsync(Program.Option(args, "--dr2") ?? Dr2Install.DefaultRoot,
++            Program.Option(args, "--cache") ?? Path.Combine("work", "dr2", "cache"));
++        var m = StageId().Match(id);
++        if (!m.Success) throw new ArgumentException($"stage id '{id}' is not <location>_route_<n>");
++        var location = m.Groups["loc"].Value;
++        var archive = install.LocationArchive(location);
++        await install.OpenLocationAsync(archive);
++        var st = new StageRef(archive, Path.GetFileNameWithoutExtension(archive).Split("__")[0], location, int.Parse(m.Groups["route"].Value));
++        Directory.CreateDirectory(Path.Combine(outDir, "raw"));
++
++        // the location folder and this route's folder (other routes' folders are left out)
++        var files = install.List($"{st.LocDir}/")
++            .Where(p => !p.StartsWith($"{st.LocDir}/route_", StringComparison.OrdinalIgnoreCase)
++                        || p.StartsWith($"{st.RouteDir}/", StringComparison.OrdinalIgnoreCase))
++            .ToList();
++        var tsv = new StringBuilder("path\tbytes\tvegetation\n");
++        var sizes = new Dictionary<string, long>();
++        foreach (var p in files)
++        {
++            sizes[p] = install.Size(p);                    // from the archive index: nothing is extracted
++            tsv.Append($"{p}\t{sizes[p]}\t{(Vegetation().IsMatch(Path.GetFileName(p)) ? "yes" : "")}\n");
++        }
++        await File.WriteAllTextAsync(Path.Combine(outDir, "files.tsv"), tsv.ToString());
++
++        long total = 0;
++        int copied = 0, dumped = 0;
++        foreach (var p in files.Where(p => Wanted(p) && sizes[p] >= 0))
++        {
++            var name = p[(st.LocDir.Length + 1)..].Replace('/', '_');
++            if (Regex.IsMatch(p, @"\.(dds|tga|png|bnk|wav)$", RegexOptions.IgnoreCase)) continue;   // media: listed only
++            string local;
++            try { local = await install.FetchAsync(p); }
++            catch (Exception e) { Console.WriteLine($"  {p}: not extracted ({e.Message})"); continue; }
++            if (p.EndsWith(".pssg", StringComparison.OrdinalIgnoreCase) && !p.EndsWith("objecttypes.pssg", StringComparison.OrdinalIgnoreCase))
++            {
++                // the element tree only; texture and mesh data stay in the game files
++                var report = Path.Combine(outDir, name + ".txt");
++                var saved = Console.Out;
++                try
++                {
++                    using var w = new StreamWriter(report);
++                    Console.SetOut(w);
++                    PssgCommands.Info([local, "--depth", "6", "--siblings", "4"]);
++                }
++                catch (Exception e) { await File.AppendAllTextAsync(report, $"\npssg-info failed: {e.Message}\n"); }
++                finally { Console.SetOut(saved); }
++                try { await File.WriteAllTextAsync(Path.Combine(outDir, name + ".ids.txt"), NodeIds(local)); }
++                catch (Exception e) { await File.WriteAllTextAsync(Path.Combine(outDir, name + ".ids.txt"), $"failed: {e.Message}\n"); }
++                dumped++;
++                continue;
++            }
++
++            if (sizes[p] > MaxFile || total + sizes[p] > MaxTotal)
++            {
++                // the header and the end of the file, for the format
++                await using var src = File.OpenRead(local);
++                var head = new byte[Math.Min(Head, src.Length)];
++                src.ReadExactly(head);
++                await File.WriteAllBytesAsync(Path.Combine(outDir, "raw", name + ".head"), head);
++                var tail = new byte[Math.Min(Tail, src.Length)];
++                src.Position = src.Length - tail.Length;
++                src.ReadExactly(tail);
++                await File.WriteAllBytesAsync(Path.Combine(outDir, "raw", name + ".tail"), tail);
++                total += head.Length + tail.Length;
++                Console.WriteLine($"  {p}: {sizes[p]} bytes, over the size limit: first {head.Length} and last {tail.Length} bytes copied");
++                continue;
++            }
++
++            File.Copy(local, Path.Combine(outDir, "raw", name), true);
++            total += sizes[p];
++            copied++;
++        }
++
++        Console.WriteLine($"vegetation-probe {id}: {files.Count} files listed, {copied} copied ({total} bytes), " +
++                          $"{dumped} PSSG trees -> {outDir}");
++        return 0;
++    }
++
++    /// <summary>Ids of the scene nodes (ROOTNODE / NODE / RENDERNODE...), indented by depth, at most 3 levels.</summary>
++    private static string NodeIds(string path)
++    {
++        var sb = new StringBuilder();
++        var lines = 0;
++        void Walk(EgoEngineLibrary.Graphics.Pssg.PssgElement e, int depth)
++        {
++            var isNode = e.Name.EndsWith("NODE", StringComparison.Ordinal);
++            if (isNode && depth < 3 && lines < 20000 && e.Attributes.FirstOrDefault(a => a.Name == "id") is { } id)
++            {
++                sb.Append(' ', 2 * depth).Append(e.Name).Append(' ').Append(id.DisplayValue).Append('\n');
++                lines++;
++            }
++
++            foreach (var c in e.ChildElements)
++            {
++                Walk(c, isNode ? depth + 1 : depth);
++            }
++        }
++
++        Walk(PssgCommands.Open(path).RootElement, 0);
++        return sb.ToString();
++    }
++}
+diff --git a/tools/dr2-extract/vendor-patches/Ego-Engine-Modding-pssg-over-2gib.patch b/tools/dr2-extract/vendor-patches/Ego-Engine-Modding-pssg-over-2gib.patch
+new file mode 100644
+index 0000000..f7d4a37
+--- /dev/null
++++ b/tools/dr2-extract/vendor-patches/Ego-Engine-Modding-pssg-over-2gib.patch
+@@ -0,0 +1,22 @@
++diff --git a/src/EgoEngineLibrary/Graphics/Pssg/PssgElement.cs b/src/EgoEngineLibrary/Graphics/Pssg/PssgElement.cs
++index 7660a3c..ce31ac8 100644
++--- a/src/EgoEngineLibrary/Graphics/Pssg/PssgElement.cs
+++++ b/src/EgoEngineLibrary/Graphics/Pssg/PssgElement.cs
++@@ -75,7 +75,7 @@ namespace EgoEngineLibrary.Graphics.Pssg
++             PssgSchemaElement schemaElement = reader.GetElementById(id);
++             var element = schemaElement.Create(file, parent);
++             element.size = reader.ReadInt32();
++-            long end = reader.BaseStream.Position + element.size;
+++            long end = reader.BaseStream.Position + unchecked((uint)element.size);   // sizes are unsigned: a root element over 2 GiB (twin_peaks tracksplit) reads negative as int
++ 
++             element.attributeSize = reader.ReadInt32();
++             long attributeEnd = reader.BaseStream.Position + element.attributeSize;
++@@ -146,7 +146,7 @@ namespace EgoEngineLibrary.Graphics.Pssg
++             {
++                 element.Value = Array.Empty<byte>();
++                 // Each element at least 12 bytes (id + size + arg size)
++-                element.ChildElements.EnsureCapacity((int)(end - reader.BaseStream.Position) / 12);
+++                element.ChildElements.EnsureCapacity((int)Math.Min((end - reader.BaseStream.Position) / 12, int.MaxValue));   // a PSSG over 2 GiB (twin_peaks tracksplit) overflowed the int cast
++                 while (reader.BaseStream.Position < end)
++                 {
++                     element.ChildElements.Add(ReadBinary(reader, file, element));
+diff --git a/tools/dr2-extract/vendor-patches/README.md b/tools/dr2-extract/vendor-patches/README.md
+index 5b9524b..1d2cde5 100644
+--- a/tools/dr2-extract/vendor-patches/README.md
++++ b/tools/dr2-extract/vendor-patches/README.md
+@@ -14,3 +14,7 @@ to those clones live here as `git diff` patches named `<third_party dir>-<topic>
+   - Output streams opened with `FileMode.Create` (truncate) and `FileShare.Read`.
+ 
+ Regenerate after further edits: `git -C third_party/ego.nefsedit diff --no-color --output=<abs path to patch>`.
++
++- `Ego-Engine-Modding-pssg-over-2gib.patch` — `PssgElement.cs`: an element's size is read as unsigned and the child
++  capacity guess is clamped. Without it a PSSG over 2 GiB (`usa/twin_peaks/tracksplit.pssg`, 2.15 GB: DirtFish) read a
++  negative root size and failed with "Non-negative number required (capacity)".
